@@ -1,9 +1,10 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import { BatchManager } from "@/components/batch-manager";
 import { ForecastOverview } from "@/components/forecast-overview";
 import { ForecastPlanner } from "@/components/forecast-planner";
-import { Badge, ErrorNote, PageHeader, Select, Spinner } from "@/components/ui";
+import { Badge, ErrorNote, PageHeader, Select, Spinner, Tabs } from "@/components/ui";
 import { api, ApiError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { useApi } from "@/lib/hooks";
@@ -20,6 +21,7 @@ export default function InfrastructurePage() {
   const [drafts, setDrafts] = useState<Record<string, PlanInputs>>({});
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<{ tone: "ok" | "bad"; text: string } | null>(null);
+  const [view, setView] = useState("forecast");
 
   const row = rows.find((r) => r.workspace_id === selected) ?? null;
   const saved = useMemo(() => (row ? normalizeInputs(row.inputs) : null), [row]);
@@ -53,7 +55,7 @@ export default function InfrastructurePage() {
     <div>
       <PageHeader
         title="Infrastructure & Forecasting"
-        subtitle="Email infrastructure, sending capacity and the accounts, prospects and spend each workspace needs to hit its meeting target."
+        subtitle="Email infrastructure, sending capacity, live batches and rotation for each workspace."
         actions={
           <Select
             className="w-72"
@@ -92,27 +94,43 @@ export default function InfrastructurePage() {
           <ForecastOverview rows={rows} onOpen={setSelected} />
         </>
       ) : (
-        <ForecastPlanner
-          key={row.workspace_id}
-          name={row.name}
-          draft={draft}
-          saved={saved}
-          hasSavedPlan={!!row.inputs}
-          live={row.live}
-          updatedAt={row.updated_at}
-          updatedBy={row.updated_by}
-          canEdit={!isViewer}
-          saving={saving}
-          onChange={(next) => setDrafts((d) => ({ ...d, [row.workspace_id]: next }))}
-          onSave={save}
-          onReset={() =>
-            setDrafts((d) => {
-              const next = { ...d };
-              delete next[row.workspace_id];
-              return next;
-            })
-          }
-        />
+        <>
+          <div className="mb-4">
+            <Tabs
+              tabs={[
+                { id: "forecast", label: "Forecast" },
+                { id: "batches", label: "Batches, rotation & tags" },
+              ]}
+              active={view}
+              onChange={setView}
+            />
+          </div>
+          {view === "batches" ? (
+            <BatchManager key={row.workspace_id} workspaceId={row.workspace_id} canEdit={!isViewer} />
+          ) : (
+            <ForecastPlanner
+              key={row.workspace_id}
+              name={row.name}
+              draft={draft}
+              saved={saved}
+              hasSavedPlan={!!row.inputs}
+              live={row.live}
+              updatedAt={row.updated_at}
+              updatedBy={row.updated_by}
+              canEdit={!isViewer}
+              saving={saving}
+              onChange={(next) => setDrafts((d) => ({ ...d, [row.workspace_id]: next }))}
+              onSave={save}
+              onReset={() =>
+                setDrafts((d) => {
+                  const next = { ...d };
+                  delete next[row.workspace_id];
+                  return next;
+                })
+              }
+            />
+          )}
+        </>
       )}
     </div>
   );
