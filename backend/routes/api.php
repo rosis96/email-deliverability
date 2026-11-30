@@ -4,6 +4,7 @@ use App\Http\Controllers\Api\ApprovalController;
 use App\Http\Controllers\Api\AuditLogController;
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\BatchController;
+use App\Http\Controllers\Api\BatchManagerController;
 use App\Http\Controllers\Api\DailyActivityController;
 use App\Http\Controllers\Api\DashboardController;
 use App\Http\Controllers\Api\InfrastructurePlanController;
@@ -57,6 +58,9 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/instantly/workspaces/{workspace}/tags', [InstantlyAccountController::class, 'tags']);
     Route::get('/instantly/workspaces/{workspace}/account', [InstantlyAccountController::class, 'show']);
 
+    // --- Live batch manager (batch = Instantly tag), per workspace ---
+    Route::get('/instantly/workspaces/{workspace}/batch-overview', [BatchManagerController::class, 'overview']);
+
     // --- Batch <-> Instantly: reads + previews (any authenticated role) ---
     Route::get('/batches/{batch}/mailboxes', [InstantlyBatchController::class, 'mailboxes']);
     Route::get('/batches/{batch}/operations', [InstantlyBatchController::class, 'operations']);
@@ -103,6 +107,13 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('/instantly/workspaces/{workspace}/account/warmup', [InstantlyAccountController::class, 'warmup']);
         // Bulk edit many mailboxes (selection / whole tag / filter).
         Route::post('/instantly/workspaces/{workspace}/bulk', [MailboxController::class, 'bulk']);
+
+        // Live batch manager writes: tags, moving mailboxes, campaign rotation.
+        Route::post('/instantly/workspaces/{workspace}/tags', [BatchManagerController::class, 'createTag']);
+        Route::patch('/instantly/workspaces/{workspace}/tags/{tag}', [BatchManagerController::class, 'updateTag']);
+        Route::delete('/instantly/workspaces/{workspace}/tags/{tag}', [BatchManagerController::class, 'deleteTag']);
+        Route::post('/instantly/workspaces/{workspace}/batches/move', [BatchManagerController::class, 'move']);
+        Route::post('/instantly/workspaces/{workspace}/batches/rotate', [BatchManagerController::class, 'rotate']);
 
         // Infrastructure plan inputs (audit-logged).
         Route::put('/infrastructure/plans/{workspace}', [InfrastructurePlanController::class, 'update']);
