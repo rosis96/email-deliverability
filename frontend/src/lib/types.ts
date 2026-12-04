@@ -76,6 +76,8 @@ export interface WorkspaceSummary {
   code: string;
   status: string;
   status_display: string;
+  notes?: string | null;
+  has_instantly_key?: boolean;
   counts_toward_totals: boolean;
   integration_status: string;
   batches_count: number;

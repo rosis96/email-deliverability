@@ -16,6 +16,8 @@ interface WorkspaceState {
   setWorkspaceId: (id: string) => void;
   loading: boolean;
   error: string | null;
+  /** Re-fetch the list, e.g. after a workspace is added, renamed or deleted. */
+  reload: () => void;
 }
 
 const KEY = "revcadence_workspace";
@@ -26,6 +28,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const [workspaceId, setId] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [version, setVersion] = useState(0);
+  const reload = useCallback(() => setVersion((v) => v + 1), []);
 
   useEffect(() => {
     let cancelled = false;
@@ -40,6 +44,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         } catch {
           /* ignore */
         }
+        // Keep the current pick if it still exists (e.g. after a rename).
         const pick = r.data.find((w) => w.workspace_id === saved) ?? r.data[0];
         setId(pick?.workspace_id ?? "");
       })
@@ -48,7 +53,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [version]);
 
   const setWorkspaceId = useCallback((id: string) => {
     setId(id);
@@ -62,7 +67,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const current = workspaces.find((w) => w.workspace_id === workspaceId) ?? null;
 
   return (
-    <WorkspaceContext.Provider value={{ workspaces, current, workspaceId, setWorkspaceId, loading, error }}>
+    <WorkspaceContext.Provider value={{ workspaces, current, workspaceId, setWorkspaceId, loading, error, reload }}>
       {children}
     </WorkspaceContext.Provider>
   );

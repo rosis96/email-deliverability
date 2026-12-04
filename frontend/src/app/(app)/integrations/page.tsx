@@ -7,6 +7,7 @@ import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { dateTime, label, num, tone } from "@/lib/format";
 import type { WorkspaceSummary } from "@/lib/types";
+import { WorkspaceManager } from "@/components/workspace-manager";
 
 interface Conn {
   id: string;
@@ -29,7 +30,7 @@ export default function IntegrationsPage() {
   const { user } = useAuth();
   const canManage = user?.role === "super_admin" || user?.role === "deliverability_manager";
   const { data, error, loading, reload } = useApi<{ data: Conn[] }>("/integrations");
-  const { data: wsData } = useApi<{ data: WorkspaceSummary[] }>("/workspaces");
+  const { data: wsData, reload: reloadWs } = useApi<{ data: WorkspaceSummary[] }>("/workspaces");
 
   const [wsId, setWsId] = useState("");
   const [key, setKey] = useState("");
@@ -73,11 +74,21 @@ export default function IntegrationsPage() {
   return (
     <div>
       <PageHeader
-        title="Integrations"
+        title="Workspaces &amp; integrations"
         subtitle="Read-only provider adapters. API keys are stored encrypted server-side and never sent to the browser. Each sync maps mailboxes to batches by provider, refreshes batch counts and daily activity, and re-runs problem detection."
       />
 
       {msg && <div className="mb-4 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-4 py-2 text-sm">{msg}</div>}
+
+      <WorkspaceManager
+        workspaces={wsData?.data ?? []}
+        canManage={canManage}
+        onChanged={(m) => {
+          setMsg(m);
+          reloadWs();
+          reload();
+        }}
+      />
 
       {canManage && (
         <Card className="mb-6 p-5">

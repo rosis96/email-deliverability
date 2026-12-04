@@ -28,7 +28,7 @@ const NAV: { section: string; items: NavItem[] }[] = [
   {
     section: "Admin",
     items: [
-      { href: "/integrations", label: "Integrations", icon: "integrations" },
+      { href: "/integrations", label: "Workspaces", icon: "integrations" },
       { href: "/settings", label: "Settings", icon: "settings" },
     ],
   },

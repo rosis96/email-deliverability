@@ -131,6 +131,11 @@ Route::middleware('auth:sanctum')->group(function () {
     // --- Decisions restricted to managers/admins ---
     Route::middleware('role:super_admin,deliverability_manager')->group(function () {
         Route::put('/settings', [SettingsController::class, 'update']);
+
+        // Workspace management (soft delete; removes the stored Instantly key).
+        Route::post('/workspaces', [WorkspaceController::class, 'store']);
+        Route::patch('/workspaces/{workspace}', [WorkspaceController::class, 'update']);
+        Route::delete('/workspaces/{workspace}', [WorkspaceController::class, 'destroy']);
         Route::post('/approvals/{approval}/approve', [ApprovalController::class, 'approve']);
         Route::post('/approvals/{approval}/reject', [ApprovalController::class, 'reject']);
 
