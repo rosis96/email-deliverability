@@ -225,12 +225,14 @@ export function Th({
 export function Td({
   children,
   className = "",
+  colSpan,
 }: {
   children?: ReactNode;
   className?: string;
+  colSpan?: number;
 }) {
   return (
-    <td className={`whitespace-nowrap border-b border-[var(--border)] px-3 py-2 ${className}`}>
+    <td colSpan={colSpan} className={`whitespace-nowrap border-b border-[var(--border)] px-3 py-2 ${className}`}>
       {children}
     </td>
   );

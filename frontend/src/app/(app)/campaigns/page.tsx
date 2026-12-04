@@ -21,19 +21,25 @@ import { Icon } from "@/components/icons";
 import { api, ApiError } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { date, dateTime, num } from "@/lib/format";
+import Link from "next/link";
 import { useWorkspace } from "@/lib/workspace";
+import { normalizeInputs, type PlanInputs, type PlanRow } from "@/lib/forecast";
 import {
   HEALTH,
+  MIN_SENDING_DAYS,
   RANGES,
   health,
   pct,
+  planVsActual,
   rangeDates,
   totals,
   type CommitmentType,
   type DailyPerf,
+  type Health,
   type Performance,
   type RangeKey,
   type Target,
+  type Totals,
 } from "@/lib/performance";
 
 export default function CampaignsPage() {
@@ -48,7 +54,32 @@ export default function CampaignsPage() {
   const [onlySending, setOnlySending] = useState(false);
 
   const today = useMemo(() => new Date(), []);
+  const period = today.toISOString().slice(0, 7);
   const { start, end } = useMemo(() => rangeDates(range, today), [range, today]);
+
+  // Month target (meetings are entered by the team) and the saved forecast plan.
+  const [target, setTarget] = useState<{ ws: string; data: Target | null } | null>(null);
+  const [plan, setPlan] = useState<{ ws: string; inputs: PlanInputs | null } | null>(null);
+  useEffect(() => {
+    if (!ws) return;
+    let cancelled = false;
+    api
+      .get<{ data: Target }>(`/workspaces/${ws}/target?period=${period}`)
+      .then((r) => !cancelled && setTarget({ ws, data: r.data }))
+      .catch(() => !cancelled && setTarget({ ws, data: null }));
+    api
+      .get<{ data: PlanRow[] }>("/infrastructure/plans")
+      .then((r) => {
+        const row = r.data.find((p) => p.workspace_id === ws);
+        if (!cancelled) setPlan({ ws, inputs: row?.inputs ? normalizeInputs(row.inputs) : null });
+      })
+      .catch(() => !cancelled && setPlan({ ws, inputs: null }));
+    return () => {
+      cancelled = true;
+    };
+  }, [ws, period]);
+  const targetReady = target?.ws === ws;
+  const h = useMemo(() => health(targetReady ? target!.data : null, today), [target, targetReady, today]);
 
   useEffect(() => {
     if (!ws) return;
@@ -119,7 +150,18 @@ export default function CampaignsPage() {
         <EmptyState icon="integrations" title="No connected workspaces" hint="Connect an Instantly workspace under Integrations first." />
       ) : (
         <>
-          <TargetCard key={ws} ws={ws} wsName={current?.name ?? ""} canEdit={!isViewer} today={today} opportunities={range === "this_month" ? t?.opportunities ?? null : null} />
+          <TargetCard
+            key={ws}
+            ws={ws}
+            wsName={current?.name ?? ""}
+            canEdit={!isViewer}
+            period={period}
+            target={targetReady ? target!.data : null}
+            loading={!targetReady}
+            h={h}
+            onSaved={(data) => setTarget({ ws, data })}
+            opportunities={range === "this_month" ? t?.opportunities ?? null : null}
+          />
 
           {loading && !perf ? (
             <PerfSkeleton />
@@ -139,6 +181,10 @@ export default function CampaignsPage() {
                   hint={`${num(t.bounced)} bounced leads`}
                 />
               </div>
+
+              {range === "this_month" && plan?.ws === ws && (
+                <PlanVsActual inputs={plan.inputs} t={t} target={targetReady ? target!.data : null} h={h} />
+              )}
 
               <div className="mb-5 grid gap-4 lg:grid-cols-2">
                 <DailyChart title="Emails sent per day" daily={perf.daily} field="sent" />
@@ -216,44 +262,40 @@ function TargetCard({
   ws,
   wsName,
   canEdit,
-  today,
+  period,
+  target,
+  loading,
+  h,
+  onSaved,
   opportunities,
 }: {
   ws: string;
   wsName: string;
   canEdit: boolean;
-  today: Date;
+  period: string;
+  target: Target | null;
+  loading: boolean;
+  h: Health;
+  onSaved: (t: Target) => void;
   opportunities: number | null;
 }) {
-  const period = today.toISOString().slice(0, 7);
-  const [target, setTarget] = useState<Target | null>(null);
-  const [loading, setLoading] = useState(true);
   const [editing, setEditing] = useState(false);
-  const [form, setForm] = useState({ commitment: "", type: "booked" as CommitmentType, delivered: "", notes: "" });
+  const [form, setForm] = useState({ commitment: "", type: "booked" as CommitmentType, booked: "", attended: "", qualified: "", notes: "" });
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<{ tone: "ok" | "bad"; text: string } | null>(null);
 
-  useEffect(() => {
-    let cancelled = false;
-    api
-      .get<{ data: Target }>(`/workspaces/${ws}/target?period=${period}`)
-      .then((r) => !cancelled && setTarget(r.data))
-      .catch(() => !cancelled && setTarget(null))
-      .finally(() => !cancelled && setLoading(false));
-    return () => {
-      cancelled = true;
-    };
-  }, [ws, period]);
-
-  const h = useMemo(() => health(target, today), [target, today]);
   const meta = HEALTH[h.key];
   const monthName = new Date(`${period}-01T00:00:00Z`).toLocaleString(undefined, { month: "long", year: "numeric", timeZone: "UTC" });
+  const str = (v: number | null | undefined) => (v == null ? "" : String(v));
+  const numOrNull = (v: string) => (v === "" ? null : Number(v));
 
   const startEdit = () => {
     setForm({
-      commitment: target?.meeting_commitment?.toString() ?? "",
+      commitment: str(target?.meeting_commitment),
       type: target?.commitment_type ?? "booked",
-      delivered: target?.meetings_to_date?.toString() ?? "",
+      booked: str(target?.booked_to_date),
+      attended: str(target?.attended_to_date),
+      qualified: str(target?.qualified_to_date),
       notes: target?.notes ?? "",
     });
     setMsg(null);
@@ -268,10 +310,12 @@ function TargetCard({
         period,
         meeting_commitment: Number(form.commitment || 0),
         commitment_type: form.type,
-        meetings_to_date: form.delivered === "" ? null : Number(form.delivered),
+        booked_to_date: numOrNull(form.booked),
+        attended_to_date: numOrNull(form.attended),
+        qualified_to_date: numOrNull(form.qualified),
         notes: form.notes || null,
       });
-      setTarget(r.data);
+      onSaved(r.data);
       setEditing(false);
       setMsg({ tone: "ok", text: r.message });
     } catch (e) {
@@ -315,24 +359,34 @@ function TargetCard({
 
       {editing ? (
         <div className="space-y-4 p-5">
-          <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
+          <div className="grid grid-cols-2 gap-4 md:grid-cols-3">
             <Field label="Meeting commitment">
               <Input type="number" min={0} value={form.commitment} onChange={(e) => setForm({ ...form, commitment: e.target.value })} />
             </Field>
-            <Field label="Counts">
+            <Field label="Commitment counts">
               <Select value={form.type} onChange={(e) => setForm({ ...form, type: e.target.value as CommitmentType })}>
                 <option value="booked">Booked meetings</option>
                 <option value="attended">Attended meetings</option>
                 <option value="qualified">Qualified meetings</option>
               </Select>
             </Field>
-            <Field label="Delivered so far" hint="Blank = not reported yet">
-              <Input type="number" min={0} value={form.delivered} onChange={(e) => setForm({ ...form, delivered: e.target.value })} />
-            </Field>
             <Field label="Notes">
               <Input value={form.notes} maxLength={2000} onChange={(e) => setForm({ ...form, notes: e.target.value })} />
             </Field>
           </div>
+          <div>
+            <div className="mb-2 text-xs font-medium text-[var(--text-muted)]">
+              Meetings so far this month <span className="font-normal text-[var(--text-faint)]">— blank = not reported yet, 0 = none</span>
+            </div>
+            <div className="grid grid-cols-3 gap-4">
+              {(["booked", "attended", "qualified"] as const).map((k) => (
+                <Field key={k} label={`${k[0].toUpperCase()}${k.slice(1)}${form.type === k ? " (committed)" : ""}`}>
+                  <Input type="number" min={0} value={form[k]} onChange={(e) => setForm({ ...form, [k]: e.target.value })} />
+                </Field>
+              ))}
+            </div>
+          </div>
+          {msg?.tone === "bad" && <p className="text-xs text-[var(--bad)]">{msg.text}</p>}
           <div className="flex justify-end gap-2">
             <Button variant="ghost" onClick={() => setEditing(false)} disabled={saving}>
               Cancel
@@ -369,6 +423,15 @@ function TargetCard({
               </div>
             ) : null}
             <p className="mt-3 text-sm text-[var(--text-muted)]">{h.reason}</p>
+            {target?.meeting_commitment ? (
+              <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-[var(--text-muted)]">
+                {(["booked", "attended", "qualified"] as const).map((k) => (
+                  <span key={k} className={target.commitment_type === k ? "font-medium text-[var(--text)]" : ""}>
+                    {k[0].toUpperCase() + k.slice(1)} <span className="tabular-nums">{target[`${k}_to_date`] ?? "—"}</span>
+                  </span>
+                ))}
+              </div>
+            ) : null}
             {msg && <p className={`mt-2 text-xs ${msg.tone === "ok" ? "text-[var(--ok)]" : "text-[var(--bad)]"}`}>{msg.text}</p>}
             {target?.notes && <p className="mt-2 text-xs text-[var(--text-faint)]">Note: {target.notes}</p>}
           </div>
@@ -385,6 +448,89 @@ function TargetCard({
           {target.updated_by ? ` by ${target.updated_by}` : ""}
         </div>
       )}
+    </Card>
+  );
+}
+
+/* ------------------------------ plan vs actual ------------------------------ */
+
+function PlanVsActual({ inputs, t, target, h }: { inputs: PlanInputs | null; t: Totals; target: Target | null; h: Health }) {
+  if (!inputs) {
+    return (
+      <Card className="mb-5 flex flex-wrap items-center justify-between gap-3 p-5">
+        <div>
+          <div className="text-sm font-semibold">Plan vs actual</div>
+          <p className="mt-1 text-sm text-[var(--text-muted)]">
+            No forecast plan is saved for this workspace yet. Save one in Infrastructure to see what was expected by today.
+          </p>
+        </div>
+        <Link href="/infrastructure" className="text-sm font-medium text-[var(--accent-text)] hover:underline">
+          Open Infrastructure →
+        </Link>
+      </Card>
+    );
+  }
+  const rows = planVsActual(inputs, t, target, h);
+  const fmt = (r: (typeof rows)[number], v: number | null) =>
+    v == null ? "—" : r.kind === "rate" ? pct(v) : ["booked", "attended", "qualified"].includes(r.key) ? (Math.round(v * 10) / 10).toLocaleString() : num(Math.round(v));
+  const signed = (r: (typeof rows)[number]) => {
+    if (r.variance == null) return "—";
+    const v = r.kind === "rate" ? Math.round(r.variance * 100) / 100 : Math.round(r.variance);
+    const body = r.kind === "rate" ? `${Math.abs(v).toFixed(2)} pp` : Math.abs(v).toLocaleString();
+    return `${v > 0 ? "+" : v < 0 ? "−" : ""}${body}${r.variancePct != null ? ` (${r.variancePct > 0 ? "+" : ""}${Math.round(r.variancePct)}%)` : ""}`;
+  };
+
+  return (
+    <Card className="mb-5 overflow-hidden">
+      <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--border)] px-5 py-3">
+        <div className="text-sm font-semibold">Plan vs actual · this month</div>
+        <div className="text-xs text-[var(--text-muted)]">
+          Plan = Infrastructure forecast at {inputs.selected_reply_rate}% · {h.elapsedDays} of {h.totalDays} sending days done
+        </div>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full border-collapse text-sm">
+          <thead>
+            <tr className="text-left text-[11px] uppercase tracking-wide text-[var(--text-faint)]">
+              <th className="px-5 py-2 font-medium">Metric</th>
+              <th className="px-3 py-2 text-right font-medium">Month plan</th>
+              <th className="px-3 py-2 text-right font-medium">Expected by today</th>
+              <th className="px-3 py-2 text-right font-medium">Actual</th>
+              <th className="px-3 py-2 text-right font-medium">Variance</th>
+              <th className="px-5 py-2 text-right font-medium">Month-end at this pace</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => {
+              const behind = r.variance != null && r.variance < 0 && (r.kind === "rate" ? r.variance < -0.05 : (r.variancePct ?? 0) < -15);
+              const ahead = r.variance != null && r.variance > 0;
+              return (
+                <tr key={r.key} className="border-t border-[var(--border)]">
+                  <td className="px-5 py-2">
+                    <div className="font-medium">{r.label}</div>
+                    {r.note && <div className="text-[11px] text-[var(--text-faint)]">{r.note}</div>}
+                  </td>
+                  <td className="px-3 py-2 text-right tabular-nums text-[var(--text-muted)]">{fmt(r, r.plan)}</td>
+                  <td className="px-3 py-2 text-right tabular-nums">{r.kind === "rate" ? "—" : fmt(r, r.expected)}</td>
+                  <td className="px-3 py-2 text-right font-semibold tabular-nums">
+                    {r.actual == null ? <span className="font-normal text-[var(--text-faint)]">Not reported</span> : fmt(r, r.actual)}
+                  </td>
+                  <td
+                    className={`px-3 py-2 text-right tabular-nums ${behind ? "text-[var(--bad)]" : ahead ? "text-[var(--ok)]" : "text-[var(--text-muted)]"}`}
+                  >
+                    {signed(r)}
+                  </td>
+                  <td className="px-5 py-2 text-right tabular-nums text-[var(--text-muted)]">{fmt(r, r.projected)}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      <p className="border-t border-[var(--border)] px-5 py-2 text-[11px] text-[var(--text-faint)]">
+        Expected = month plan × sending days done ÷ sending days in the month (Mon–Fri). Rates compare against the plan itself, in
+        percentage points. Month-end needs {MIN_SENDING_DAYS}+ sending days. Instantly figures include today so far.
+      </p>
     </Card>
   );
 }

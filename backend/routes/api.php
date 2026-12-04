@@ -81,6 +81,7 @@ Route::middleware('auth:sanctum')->group(function () {
     // --- Campaigns & performance (merged from Campaign OS) ---
     Route::get('/instantly/workspaces/{workspace}/performance', [PerformanceController::class, 'performance']);
     Route::get('/workspaces/{workspace}/target', [PerformanceController::class, 'target']);
+    Route::get('/performance/overview', [PerformanceController::class, 'overview']);
 
     // --- Operational writes (super_admin, deliverability_manager, operator) ---
     Route::middleware('role:super_admin,deliverability_manager,operator')->group(function () {
