@@ -71,6 +71,15 @@ class InfrastructurePlanController extends Controller
             'inputs.reply_rates' => ['required', 'array', 'min:1', 'max:20'],
             'inputs.reply_rates.*' => ['numeric', 'gt:0', 'max:100'],
             'inputs.notes' => ['nullable', 'string', 'max:5000'],
+            // Detailed funnel (ported from Campaign OS). Optional so older plans still save.
+            'inputs.funnel_mode' => ['sometimes', Rule::in(['simple', 'detailed'])],
+            'inputs.positive_share_pct' => ['sometimes', 'numeric', 'min:0', 'max:100'],
+            'inputs.booking_pct' => ['sometimes', 'numeric', 'min:0', 'max:100'],
+            'inputs.meeting_type' => ['sometimes', Rule::in(['booked', 'attended', 'qualified'])],
+            'inputs.attendance_pct' => ['sometimes', 'numeric', 'min:0', 'max:100'],
+            'inputs.qualification_pct' => ['sometimes', 'numeric', 'min:0', 'max:100'],
+            'inputs.lead_bounce_pct' => ['sometimes', 'numeric', 'min:0', 'lt:100'],
+            'inputs.utilisation_pct' => ['sometimes', 'numeric', 'gt:0', 'max:100'],
         ]);
 
         $mix = round((float) collect($data['inputs']['providers'])->sum('mix_pct'), 2);

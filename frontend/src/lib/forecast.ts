@@ -14,6 +14,16 @@
  *                              (disconnected accounts are still being paid for)
  *   total monthly cost       = current cost + additional cost
  *   est. meetings booked     = planned sending capacity ÷ steps × reply rate × conversion
+ *
+ * Detailed funnel (ported from Campaign OS, optional per plan):
+ *   the scenario rate becomes the ALL-replies rate, and
+ *   positive replies          = replies × positive share
+ *   meetings                  = positive × booking rate
+ *                               (× show-up rate for attended, × qualification for qualified)
+ * Both modes:
+ *   leads to upload           = reachable prospects ÷ (1 − lead bounce %)
+ *   usable capacity           = accounts × daily limit × days × utilisation %
+ * With bounce 0% and utilisation 100% (the defaults) the numbers match the simple model.
  */
 
 export type ProviderKind = "google" | "microsoft" | "smtp" | "other";
@@ -30,6 +40,9 @@ export type ProviderLine = {
   disconnected: number;
 };
 
+export type FunnelMode = "simple" | "detailed";
+export type MeetingType = "booked" | "attended" | "qualified";
+
 export type PlanInputs = {
   providers: ProviderLine[];
   sending_days_per_month: number;
@@ -40,6 +53,22 @@ export type PlanInputs = {
   selected_reply_rate: number;
   reply_rates: number[];
   notes: string | null;
+  // Detailed funnel (Campaign OS model). Ignored in simple mode.
+  funnel_mode: FunnelMode;
+  positive_share_pct: number; // positive replies ÷ all replies
+  booking_pct: number; // booked meetings ÷ positive replies
+  meeting_type: MeetingType; // which meetings the target counts
+  attendance_pct: number; // attended ÷ booked
+  qualification_pct: number; // qualified ÷ attended
+  // Both modes.
+  lead_bounce_pct: number; // leads lost to bounces before they can reply
+  utilisation_pct: number; // share of the daily limit actually sent
+};
+
+export const MEETING_TYPE_LABEL: Record<MeetingType, string> = {
+  booked: "Booked",
+  attended: "Attended",
+  qualified: "Qualified",
 };
 
 export const DEFAULT_REPLY_RATES = [0.1, 0.2, 0.3, 0.5, 0.7, 0.8, 1, 2, 3];
@@ -92,6 +121,14 @@ export function defaultInputs(): PlanInputs {
     selected_reply_rate: 0.5,
     reply_rates: [...DEFAULT_REPLY_RATES],
     notes: null,
+    funnel_mode: "simple",
+    positive_share_pct: 20,
+    booking_pct: 35,
+    meeting_type: "booked",
+    attendance_pct: 80,
+    qualification_pct: 70,
+    lead_bounce_pct: 0,
+    utilisation_pct: 100,
   };
 }
 
@@ -109,6 +146,31 @@ export function normalizeInputs(saved: Partial<PlanInputs> | null | undefined): 
 }
 
 const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+
+/**
+ * The funnel as plain fractions, whichever mode the plan uses.
+ *   conv          meetings per positive reply
+ *   positiveShare positive replies per counted reply (1 in simple mode: the rate already IS positive)
+ */
+export function funnel(p: PlanInputs) {
+  const detailed = p.funnel_mode === "detailed";
+  let conv = n(p.reply_to_meeting_pct) / 100;
+  if (detailed) {
+    conv = n(p.booking_pct) / 100;
+    if (p.meeting_type === "attended" || p.meeting_type === "qualified") conv *= n(p.attendance_pct) / 100;
+    if (p.meeting_type === "qualified") conv *= n(p.qualification_pct) / 100;
+  }
+  return {
+    detailed,
+    conv,
+    positiveShare: detailed ? n(p.positive_share_pct) / 100 : 1,
+    bounce: Math.min(0.99, Math.max(0, n(p.lead_bounce_pct) / 100)),
+    util: Math.max(0, n(p.utilisation_pct) / 100),
+  };
+}
+
+/** What the scenario rates mean for this plan, for labels. */
+export const rateLabel = (p: PlanInputs) => (p.funnel_mode === "detailed" ? "reply rate" : "positive reply rate");
 
 /* ------------------------------------------------------------------ */
 /* 1. Existing infrastructure                                          */
@@ -191,7 +253,7 @@ export function infrastructure(p: PlanInputs): Infra {
 /* ------------------------------------------------------------------ */
 
 export function positiveRepliesNeeded(p: PlanInputs): number {
-  const conv = n(p.reply_to_meeting_pct) / 100;
+  const { conv } = funnel(p);
   return conv > 0 ? Math.ceil(n(p.meeting_target) / conv) : 0;
 }
 
@@ -213,7 +275,8 @@ export type LineScenario = {
 export type Scenario = {
   reply_rate: number; // %
   positive_replies: number;
-  prospects: number;
+  prospects: number; // reachable prospects needed
+  leads: number; // leads to upload (adds the bounce loss)
   emails: number;
   daily_emails: number;
   lines: LineScenario[];
@@ -235,18 +298,20 @@ export type Scenario = {
 export function scenario(p: PlanInputs, replyRatePct: number, infra = infrastructure(p)): Scenario {
   const days = n(p.sending_days_per_month);
   const steps = Math.max(1, n(p.emails_per_prospect));
-  const conv = n(p.reply_to_meeting_pct) / 100;
+  const { conv, positiveShare, bounce, util } = funnel(p);
   const rate = n(replyRatePct) / 100;
   const backupPct = n(p.backup_pct) / 100;
 
   const positive_replies = positiveRepliesNeeded(p);
-  const prospects = rate > 0 ? Math.ceil(positive_replies / rate) : 0;
-  const emails = prospects * steps;
+  const positiveRate = rate * positiveShare;
+  const prospects = positiveRate > 0 ? Math.ceil(positive_replies / positiveRate) : 0;
+  const leads = Math.ceil(prospects / (1 - bounce));
+  const emails = leads * steps;
 
   const mixTotal = p.providers.reduce((a, l) => a + Math.max(0, n(l.mix_pct)), 0);
   const weights = p.providers.map((l) => (mixTotal > 0 ? Math.max(0, n(l.mix_pct)) / mixTotal : 0));
-  // Emails one "blended" account sends per month.
-  const blended = p.providers.reduce((a, l, i) => a + weights[i] * n(l.daily_limit) * days, 0);
+  // Emails one "blended" account actually sends per month (after utilisation).
+  const blended = p.providers.reduce((a, l, i) => a + weights[i] * n(l.daily_limit) * days, 0) * util;
   const feasible = emails === 0 || blended > 0;
   const accountsNeeded = blended > 0 ? emails / blended : 0;
 
@@ -277,13 +342,15 @@ export function scenario(p: PlanInputs, replyRatePct: number, infra = infrastruc
     (a, l, i) => a + Math.max(n(l.active), lines[i].required_active) * n(l.daily_limit) * days,
     0,
   );
-  const meetings = (capacity: number) => (capacity / steps) * rate * conv;
+  // capacity → leads contacted → reachable → positive replies → meetings
+  const meetings = (capacity: number) => ((capacity * util) / steps) * (1 - bounce) * positiveRate * conv;
   const meetings_planned = meetings(plannedCapacity);
 
   return {
     reply_rate: replyRatePct,
     positive_replies,
     prospects,
+    leads,
     emails,
     daily_emails: days > 0 ? Math.ceil(emails / days) : 0,
     lines,
@@ -298,7 +365,7 @@ export function scenario(p: PlanInputs, replyRatePct: number, infra = infrastruc
     meetings_current: meetings(infra.monthly_capacity),
     meetings_planned,
     cost_per_meeting: meetings_planned > 0 ? total_cost / meetings_planned : null,
-    coverage_pct: emails > 0 ? (infra.monthly_capacity / emails) * 100 : 100,
+    coverage_pct: emails > 0 ? ((infra.monthly_capacity * util) / emails) * 100 : 100,
     feasible,
   };
 }
@@ -316,7 +383,14 @@ export function validate(p: PlanInputs): string[] {
   else if (Math.abs(mix - 100) > 0.5) issues.push(`Provider mix adds up to ${round(mix, 1)}% — it must total 100%.`);
   if (p.providers.some((l) => n(l.mix_pct) > 0 && n(l.daily_limit) <= 0))
     issues.push("A provider with a mix share has a daily limit of 0, so it can't send anything.");
-  if (n(p.reply_to_meeting_pct) <= 0) issues.push("Positive reply → meeting conversion must be above 0%.");
+  if (p.funnel_mode === "detailed") {
+    if (n(p.positive_share_pct) <= 0) issues.push("Positive share of replies must be above 0%.");
+    if (n(p.booking_pct) <= 0) issues.push("Booking rate must be above 0%.");
+    if (p.meeting_type !== "booked" && n(p.attendance_pct) <= 0) issues.push("Show-up rate must be above 0%.");
+    if (p.meeting_type === "qualified" && n(p.qualification_pct) <= 0) issues.push("Qualification rate must be above 0%.");
+  } else if (n(p.reply_to_meeting_pct) <= 0) issues.push("Positive reply → meeting conversion must be above 0%.");
+  if (n(p.lead_bounce_pct) >= 100) issues.push("Lead bounce must be below 100%.");
+  if (n(p.utilisation_pct) <= 0) issues.push("Capacity utilisation must be above 0%.");
   if (n(p.emails_per_prospect) < 1) issues.push("Emails per prospect must be at least 1.");
   if (n(p.sending_days_per_month) < 1) issues.push("Sending days per month must be at least 1.");
   if (p.providers.some((l) => !l.name.trim())) issues.push("Every provider line needs a name.");

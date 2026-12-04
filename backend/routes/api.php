@@ -12,6 +12,7 @@ use App\Http\Controllers\Api\InstantlyAccountController;
 use App\Http\Controllers\Api\InstantlyBatchController;
 use App\Http\Controllers\Api\IntegrationController;
 use App\Http\Controllers\Api\MailboxController;
+use App\Http\Controllers\Api\PerformanceController;
 use App\Http\Controllers\Api\PlacementTestController;
 use App\Http\Controllers\Api\ProblemController;
 use App\Http\Controllers\Api\RotationController;
@@ -77,6 +78,10 @@ Route::middleware('auth:sanctum')->group(function () {
     // --- Email Infrastructure & Meeting Forecasting (read) ---
     Route::get('/infrastructure/plans', [InfrastructurePlanController::class, 'index']);
 
+    // --- Campaigns & performance (merged from Campaign OS) ---
+    Route::get('/instantly/workspaces/{workspace}/performance', [PerformanceController::class, 'performance']);
+    Route::get('/workspaces/{workspace}/target', [PerformanceController::class, 'target']);
+
     // --- Operational writes (super_admin, deliverability_manager, operator) ---
     Route::middleware('role:super_admin,deliverability_manager,operator')->group(function () {
         Route::post('/batches', [BatchController::class, 'store']);
@@ -117,6 +122,9 @@ Route::middleware('auth:sanctum')->group(function () {
 
         // Infrastructure plan inputs (audit-logged).
         Route::put('/infrastructure/plans/{workspace}', [InfrastructurePlanController::class, 'update']);
+
+        // Monthly meeting commitment + meetings delivered (audit-logged).
+        Route::put('/workspaces/{workspace}/target', [PerformanceController::class, 'saveTarget']);
     });
 
     // --- Decisions restricted to managers/admins ---

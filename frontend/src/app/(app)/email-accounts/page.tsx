@@ -12,7 +12,8 @@ import {
   Input,
   PageHeader,
   Select,
-  Spinner,
+  Skeleton,
+  StatCard,
   Table,
   Td,
   Th,
@@ -21,6 +22,7 @@ import { Icon } from "@/components/icons";
 import { api, ApiError } from "@/lib/api";
 import { date, dateTime, label, num } from "@/lib/format";
 import { useAuth } from "@/lib/auth";
+import { useWorkspace } from "@/lib/workspace";
 import {
   BATCH_STATE,
   DEFAULT_THRESHOLDS,
@@ -34,7 +36,6 @@ import {
   type BmOverview,
   type Op,
 } from "@/lib/batches";
-import type { InstantlyWorkspaceRef } from "@/lib/types";
 
 /* ---------------------------------- helpers --------------------------------- */
 
@@ -98,10 +99,7 @@ export default function DashboardPage() {
   const { user } = useAuth();
   const canEdit = !!user && user.role !== "viewer";
 
-  const [workspaces, setWorkspaces] = useState<InstantlyWorkspaceRef[]>([]);
-  const [ws, setWs] = useState("");
-  const [wsLoading, setWsLoading] = useState(true);
-  const [wsError, setWsError] = useState<string | null>(null);
+  const { workspaces, workspaceId: ws, current, loading: wsLoading, error: wsError } = useWorkspace();
 
   const [overview, setOverview] = useState<BmOverview | null>(null);
   const [loading, setLoading] = useState(false);
@@ -111,25 +109,13 @@ export default function DashboardPage() {
   const [search, setSearch] = useState("");
   const [openTag, setOpenTag] = useState<string | null>(null);
 
-  useEffect(() => {
-    let cancelled = false;
-    const run = async () => {
-      try {
-        const r = await api.get<{ data: InstantlyWorkspaceRef[] }>("/instantly/workspaces");
-        if (cancelled) return;
-        setWorkspaces(r.data);
-        if (r.data.length) setWs((cur) => cur || r.data[0].workspace_id);
-      } catch (e) {
-        if (!cancelled) setWsError(e instanceof ApiError ? e.message : "Failed to load workspaces");
-      } finally {
-        if (!cancelled) setWsLoading(false);
-      }
-    };
-    run();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  // Switching workspace (header switcher) closes the open tag and clears the search.
+  const [shownWs, setShownWs] = useState(ws);
+  if (ws !== shownWs) {
+    setShownWs(ws);
+    setOpenTag(null);
+    setSearch("");
+  }
 
   // Load the workspace's tags + per-tag mailbox stats (live from Instantly, cached 5 min server-side).
   useEffect(() => {
@@ -183,7 +169,7 @@ export default function DashboardPage() {
   }, [overview]);
 
   const refresh = () => setReload((r) => ({ n: r.n + 1, fresh: true }));
-  const wsName = workspaces.find((w) => w.workspace_id === ws)?.name ?? "";
+  const wsName = current?.name ?? "";
   const opened = stats.find((s) => s.id === openTag) ?? null;
 
   return (
@@ -192,59 +178,61 @@ export default function DashboardPage() {
         title="Dashboard"
         subtitle="Pick a workspace to see its tags. Open a tag to see its mailbox count, warmup history and settings, and change every mailbox in it at once."
         actions={
-          <div className="flex items-center gap-2">
-            <Select
-              className="w-72"
-              value={ws}
-              onChange={(e) => {
-                setOpenTag(null);
-                setSearch("");
-                setWs(e.target.value);
-              }}
-            >
-              {wsLoading ? (
-                <option value="">Loading workspaces…</option>
-              ) : workspaces.length === 0 ? (
-                <option value="">No connected workspaces</option>
-              ) : null}
-              {workspaces.map((w) => (
-                <option key={w.workspace_id} value={w.workspace_id}>
-                  {w.name} ({w.code})
-                </option>
-              ))}
-            </Select>
+          <div className="flex items-center gap-3">
+            {overview && (
+              <span className="hidden text-xs text-[var(--text-faint)] md:inline">
+                {loading ? "Refreshing…" : `Updated ${dateTime(overview.fetched_at)}`}
+              </span>
+            )}
             <Button onClick={refresh} disabled={!ws || loading}>
-              <Icon name="refresh" size={14} /> Refresh
+              <Icon name="refresh" size={14} className={loading ? "animate-spin" : ""} /> Refresh
             </Button>
           </div>
         }
       />
 
-      {wsError && <ErrorNote message={wsError} />}
-      {error && <ErrorNote message={error} />}
+      {(wsError || error) && (
+        <div className="mb-4">
+          <ErrorNote message={(wsError || error)!} />
+        </div>
+      )}
 
       {wsLoading ? (
-        <Spinner />
+        <DashboardSkeleton />
       ) : workspaces.length === 0 ? (
-        <EmptyState title="No connected workspaces" hint="Connect an Instantly workspace under Integrations first." />
+        <EmptyState
+          icon="integrations"
+          title="No connected workspaces"
+          hint="Connect an Instantly workspace under Integrations to see its tags here."
+        />
       ) : loading && !overview ? (
-        <div className="py-10 text-center text-sm text-[var(--text-muted)]">
-          <Spinner />
-          Loading tags from Instantly — this can take ~15 seconds the first time.
+        <div>
+          <DashboardSkeleton />
+          <p className="mt-3 text-center text-xs text-[var(--text-muted)]">
+            Loading tags from Instantly. The first load can take about 15 seconds.
+          </p>
         </div>
       ) : overview ? (
         <>
-          <Card className="mb-4 flex flex-wrap items-center gap-x-6 gap-y-1 px-4 py-3 text-sm">
-            <span className="font-semibold">{wsName}</span>
-            <span>{num(totals.tags)} tags</span>
-            <span>{num(totals.total)} mailboxes</span>
-            <span className="text-[var(--ok)]">{num(totals.active)} active</span>
-            <span className="text-[var(--text-muted)]">{num(totals.paused)} paused</span>
-            <span className="text-[var(--bad)]">{num(totals.errors)} in error</span>
-            <span className="ml-auto text-xs text-[var(--text-faint)]">
-              {loading ? "Refreshing…" : `Fetched ${dateTime(overview.fetched_at)}`}
-            </span>
-          </Card>
+          <div className="mb-5 grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
+            <StatCard label="Tags" value={num(totals.tags)} icon="tag" hint={wsName} />
+            <StatCard label="Mailboxes" value={num(totals.total)} icon="mail" hint="Across every tag" />
+            <StatCard
+              label="Active"
+              value={num(totals.active)}
+              icon="play"
+              tone="ok"
+              hint={totals.total ? `${Math.round((totals.active / totals.total) * 100)}% of mailboxes` : undefined}
+            />
+            <StatCard label="Paused" value={num(totals.paused)} icon="pause" hint="Not sending" />
+            <StatCard
+              label="In error"
+              value={num(totals.errors)}
+              icon="problems"
+              tone={totals.errors ? "bad" : undefined}
+              hint={totals.errors ? "Need reconnecting or a fix" : "None, all healthy"}
+            />
+          </div>
 
           <div className="mb-3 flex items-center gap-2">
             <div className="relative">
@@ -258,11 +246,17 @@ export default function DashboardPage() {
                 className="w-64 pl-8"
               />
             </div>
-            <span className="ml-auto text-xs text-[var(--text-muted)]">Click a tag to view and manage it</span>
+            <span className="ml-auto hidden text-xs text-[var(--text-muted)] sm:inline">
+              {visible.length === stats.length ? `${num(stats.length)} tags` : `${num(visible.length)} of ${num(stats.length)} tags`} · click a tag to manage it
+            </span>
           </div>
 
           {visible.length === 0 ? (
-            <EmptyState title="No tags" hint={search ? "No tag matches your search." : "This workspace has no tags yet."} />
+            <EmptyState
+              icon="tag"
+              title={search ? "No matching tags" : "No tags yet"}
+              hint={search ? "No tag matches your search." : "Tag mailboxes in Instantly (or under Batches) to group them here."}
+            />
           ) : (
             <Table>
               <thead>
@@ -288,11 +282,13 @@ export default function DashboardPage() {
                     <tr
                       key={s.id}
                       onClick={() => setOpenTag(s.id)}
-                      className="cursor-pointer hover:bg-[var(--surface-2)]"
+                      className="cursor-pointer transition-colors hover:bg-[var(--surface-2)]"
                     >
                       <Td className="font-medium">
-                        <span className="inline-flex items-center gap-1.5">
-                          <Icon name="tag" size={13} />
+                        <span className="inline-flex items-center gap-2">
+                          <span className="flex h-6 w-6 items-center justify-center rounded-md bg-[var(--accent-soft)] text-[var(--accent-text)]">
+                            <Icon name="tag" size={13} />
+                          </span>
                           {s.label}
                         </span>
                       </Td>
@@ -305,7 +301,9 @@ export default function DashboardPage() {
                       <Td className="text-right tabular-nums">
                         {num(s.warmupOn)}/{num(s.total)}
                       </Td>
-                      <Td className="text-right tabular-nums">{s.avgScore != null ? `${s.avgScore}%` : "—"}</Td>
+                      <Td className="text-right">
+                        <ScoreBar score={s.avgScore} />
+                      </Td>
                       <Td className="text-[var(--text-muted)]">{date(x?.firstStart)}</Td>
                       <Td className="text-right tabular-nums">{s.medianDays != null ? `${s.medianDays}d` : "—"}</Td>
                       <Td className="text-right tabular-nums">{num(s.capacity)}/day</Td>
@@ -735,6 +733,48 @@ function Stat({ label: l, value, hint, tone }: { label: string; value: string; h
       <div className="text-[11px] font-medium uppercase tracking-wide text-[var(--text-faint)]">{l}</div>
       <div className={`mt-0.5 text-lg font-semibold tabular-nums ${tone === "bad" ? "text-[var(--bad)]" : ""}`}>{value}</div>
       {hint && <div className="mt-0.5 text-xs text-[var(--text-muted)]">{hint}</div>}
+    </div>
+  );
+}
+
+/* ------------------------------ small pieces -------------------------------- */
+
+function ScoreBar({ score }: { score: number | null }) {
+  if (score == null) return <span className="text-[var(--text-faint)]">—</span>;
+  const tone = score >= 95 ? "var(--ok)" : score >= 85 ? "var(--warn)" : "var(--bad)";
+  return (
+    <span className="inline-flex items-center justify-end gap-2">
+      <span className="h-1.5 w-14 overflow-hidden rounded-full bg-[var(--surface-2)]">
+        <span className="block h-full rounded-full" style={{ width: `${Math.min(100, Math.max(0, score))}%`, background: tone }} />
+      </span>
+      <span className="w-9 text-right tabular-nums">{score}%</span>
+    </span>
+  );
+}
+
+function DashboardSkeleton() {
+  return (
+    <div>
+      <div className="mb-5 grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
+        {Array.from({ length: 5 }).map((_, i) => (
+          <Card key={i} className="p-4">
+            <Skeleton className="h-3 w-16" />
+            <Skeleton className="mt-3 h-7 w-20" />
+            <Skeleton className="mt-2 h-3 w-24" />
+          </Card>
+        ))}
+      </div>
+      <Card className="divide-y divide-[var(--border)]">
+        {Array.from({ length: 6 }).map((_, i) => (
+          <div key={i} className="flex items-center gap-4 px-4 py-3">
+            <Skeleton className="h-4 w-40" />
+            <Skeleton className="ml-auto h-4 w-12" />
+            <Skeleton className="h-4 w-12" />
+            <Skeleton className="h-4 w-20" />
+            <Skeleton className="h-5 w-16" />
+          </div>
+        ))}
+      </Card>
     </div>
   );
 }
