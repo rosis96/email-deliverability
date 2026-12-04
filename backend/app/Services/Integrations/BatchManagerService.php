@@ -61,7 +61,7 @@ class BatchManagerService
 
     private function cacheKey(Workspace $workspace): string
     {
-        return 'batch-manager:'.$workspace->id;
+        return 'batch-manager:v2:'.$workspace->id;
     }
 
     private function fetch(Workspace $workspace): array
@@ -83,7 +83,11 @@ class BatchManagerService
             'warmup_score' => $a['stat_warmup_score'] ?? null,
             'warmup_started_at' => $a['timestamp_warmup_start'] ?? null,
             'warmup_limit' => $a['warmup']['limit'] ?? null,
+            'warmup_increment' => isset($a['warmup']['increment']) ? (string) $a['warmup']['increment'] : null,
+            'warmup_reply_rate' => $a['warmup']['reply_rate'] ?? null,
             'daily_limit' => $a['daily_limit'] ?? null,
+            'sending_gap' => $a['sending_gap'] ?? null,
+            'enable_slow_ramp' => $a['enable_slow_ramp'] ?? null,
             'created_at' => $a['timestamp_created'] ?? null,
             'tag_ids' => array_values(array_filter(array_map(fn ($t) => $t['id'] ?? null, $a['tags'] ?? []))),
         ], array_values(array_filter($client->allAccounts(), fn ($a) => ! empty($a['email']))));

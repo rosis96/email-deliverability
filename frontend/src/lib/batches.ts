@@ -20,6 +20,11 @@ export interface BmMailbox {
   warmup_started_at: string | null;
   warmup_limit: number | null;
   daily_limit: number | null;
+  // Optional: older cached overviews may not carry these yet.
+  warmup_increment?: string | null;
+  warmup_reply_rate?: number | null;
+  sending_gap?: number | null;
+  enable_slow_ramp?: boolean | null;
   created_at: string | null;
   tag_ids: string[];
 }

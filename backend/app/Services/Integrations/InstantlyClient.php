@@ -148,6 +148,36 @@ class InstantlyClient
         return $out;
     }
 
+    /**
+     * Totals per campaign over a date range (all campaigns when no id given).
+     * Fields: campaign_id, campaign_name, campaign_status, leads_count,
+     * contacted_count, new_leads_contacted_count, emails_sent_count,
+     * reply_count, reply_count_unique, reply_count_automatic, bounced_count,
+     * unsubscribed_count, completed_count, total_opportunities, …
+     *
+     * @return array<int,array>
+     */
+    public function campaignsAnalytics(string $startDate, string $endDate): array
+    {
+        $res = $this->get('/campaigns/analytics', ['start_date' => $startDate, 'end_date' => $endDate]);
+
+        return array_is_list($res) ? $res : ($res['items'] ?? []);
+    }
+
+    /**
+     * Workspace-wide daily series across all campaigns.
+     * Fields: date, sent, contacted, new_leads_contacted, replies,
+     * unique_replies, replies_automatic, opportunities, unique_opportunities, …
+     *
+     * @return array<int,array>
+     */
+    public function campaignsDailyAnalytics(string $startDate, string $endDate): array
+    {
+        $res = $this->get('/campaigns/analytics/daily', ['start_date' => $startDate, 'end_date' => $endDate]);
+
+        return array_is_list($res) ? $res : ($res['items'] ?? []);
+    }
+
     /** One analytics request for a set of emails. */
     private function fetchDailyChunk(array $emails, string $startDate, string $endDate): array
     {

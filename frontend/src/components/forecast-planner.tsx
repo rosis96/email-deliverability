@@ -10,13 +10,17 @@ import {
   fmtNum,
   fmtPct,
   fmtUsd,
+  funnel,
   infrastructure,
+  MEETING_TYPE_LABEL,
+  rateLabel,
   newLineId,
   positiveRepliesNeeded,
   scenario,
   scenarios,
   validate,
   type LiveSnapshot,
+  type MeetingType,
   type PlanInputs,
   type ProviderKind,
   type ProviderLine,
@@ -156,6 +160,9 @@ export function ForecastPlanner({
   const sel = useMemo(() => scenario(p, p.selected_reply_rate, infra), [p, infra]);
   const savedSel = useMemo(() => scenario(saved, saved.selected_reply_rate), [saved]);
   const replies = positiveRepliesNeeded(p);
+  const fun = funnel(p);
+  const detailed = p.funnel_mode === "detailed";
+  const meetingWord = detailed ? MEETING_TYPE_LABEL[p.meeting_type] : "Qualified";
   const [newRate, setNewRate] = useState("");
 
   const set = <K extends keyof PlanInputs>(k: K, v: PlanInputs[K]) => onChange({ ...p, [k]: v });
@@ -359,16 +366,64 @@ export function ForecastPlanner({
       </Section>
 
       {/* 2. Meeting forecast */}
-      <Section title="2. Meeting forecast" subtitle="Targets and funnel assumptions. Positive reply rate is measured per unique prospect contacted.">
+      <Section
+        title="2. Meeting forecast"
+        subtitle={
+          detailed
+            ? "Detailed funnel: all replies → positive replies → booked meetings (→ attended → qualified). Reply rate is per unique prospect reached."
+            : "Targets and funnel assumptions. Positive reply rate is measured per unique prospect contacted."
+        }
+        actions={
+          <div className="inline-flex rounded-lg border border-[var(--border-strong)] p-0.5 text-xs">
+            {(["simple", "detailed"] as const).map((m) => (
+              <button
+                key={m}
+                disabled={ro}
+                onClick={() => set("funnel_mode", m)}
+                className={`rounded-md px-2.5 py-1 font-medium transition disabled:cursor-not-allowed ${
+                  p.funnel_mode === m ? "bg-[var(--accent)] text-[var(--accent-fg)]" : "text-[var(--text-muted)] hover:text-[var(--text)]"
+                }`}
+              >
+                {m === "simple" ? "Simple funnel" : "Detailed funnel"}
+              </button>
+            ))}
+          </div>
+        }
+      >
         <div className="grid gap-4 lg:grid-cols-[minmax(0,420px)_1fr]">
           <Card className="grid grid-cols-2 gap-3 p-4">
-            <LabeledNum label="Qualified meetings / month" value={p.meeting_target} step="1" disabled={ro} onChange={(v) => set("meeting_target", v)} />
-            <LabeledNum label="Positive reply → meeting" suffix="%" value={p.reply_to_meeting_pct} disabled={ro} onChange={(v) => set("reply_to_meeting_pct", v)} />
+            <LabeledNum label={`${meetingWord} meetings / month`} value={p.meeting_target} step="1" disabled={ro} onChange={(v) => set("meeting_target", v)} />
+            {detailed ? (
+              <label className="block">
+                <div className="mb-1 text-xs font-medium text-[var(--text-muted)]">Target counts</div>
+                <Select value={p.meeting_type} disabled={ro} onChange={(e) => set("meeting_type", e.target.value as MeetingType)}>
+                  <option value="booked">Booked meetings</option>
+                  <option value="attended">Attended meetings</option>
+                  <option value="qualified">Qualified meetings</option>
+                </Select>
+              </label>
+            ) : (
+              <LabeledNum label="Positive reply → meeting" suffix="%" value={p.reply_to_meeting_pct} disabled={ro} onChange={(v) => set("reply_to_meeting_pct", v)} />
+            )}
+            {detailed && (
+              <>
+                <LabeledNum label="Positive share of replies" suffix="%" value={p.positive_share_pct} disabled={ro} onChange={(v) => set("positive_share_pct", v)} />
+                <LabeledNum label="Positive → booked" suffix="%" value={p.booking_pct} disabled={ro} onChange={(v) => set("booking_pct", v)} />
+                {p.meeting_type !== "booked" && (
+                  <LabeledNum label="Show-up rate" suffix="%" value={p.attendance_pct} disabled={ro} onChange={(v) => set("attendance_pct", v)} />
+                )}
+                {p.meeting_type === "qualified" && (
+                  <LabeledNum label="Attended → qualified" suffix="%" value={p.qualification_pct} disabled={ro} onChange={(v) => set("qualification_pct", v)} />
+                )}
+              </>
+            )}
             <LabeledNum label="Emails per prospect (sequence)" value={p.emails_per_prospect} step="1" min={1} disabled={ro} onChange={(v) => set("emails_per_prospect", v)} />
             <LabeledNum label="Sending days / month" value={p.sending_days_per_month} step="1" min={1} disabled={ro} onChange={(v) => set("sending_days_per_month", v)} />
+            <LabeledNum label="Lead bounce" suffix="%" value={p.lead_bounce_pct} disabled={ro} onChange={(v) => set("lead_bounce_pct", v)} />
+            <LabeledNum label="Capacity utilisation" suffix="%" value={p.utilisation_pct} disabled={ro} onChange={(v) => set("utilisation_pct", v)} />
             <LabeledNum label="Backup capacity" suffix="%" value={p.backup_pct} disabled={ro} onChange={(v) => set("backup_pct", v)} />
             <label className="block">
-              <div className="mb-1 text-xs font-medium text-[var(--text-muted)]">Planning reply rate</div>
+              <div className="mb-1 text-xs font-medium text-[var(--text-muted)]">Planning {rateLabel(p)}</div>
               <Select value={String(p.selected_reply_rate)} disabled={ro} onChange={(e) => set("selected_reply_rate", parseFloat(e.target.value))}>
                 {[...new Set([...p.reply_rates, p.selected_reply_rate])].sort((a, b) => a - b).map((r) => (
                   <option key={r} value={r}>{fmtPct(r)}</option>
@@ -377,8 +432,16 @@ export function ForecastPlanner({
             </label>
           </Card>
           <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
-            <Metric label="Positive replies needed" value={fmtInt(replies)} hint={`${fmtInt(p.meeting_target)} meetings ÷ ${fmtNum(p.reply_to_meeting_pct)}%`} />
-            <Metric label="Unique prospects / month" value={fmtInt(sel.prospects)} hint={`at ${fmtPct(p.selected_reply_rate)} positive reply rate`} />
+            <Metric
+              label="Positive replies needed"
+              value={fmtInt(replies)}
+              hint={`${fmtInt(p.meeting_target)} meetings ÷ ${fmtNum(fun.conv * 100)}% ${detailed ? "positive → meeting" : ""}`}
+            />
+            <Metric
+              label="Leads to upload / month"
+              value={fmtInt(sel.leads)}
+              hint={`${fmtInt(sel.prospects)} reachable at ${fmtPct(p.selected_reply_rate)} ${rateLabel(p)}${fun.bounce > 0 ? ` + ${fmtNum(fun.bounce * 100)}% bounce` : ""}`}
+            />
             <Metric label="Emails / month" value={fmtInt(sel.emails)} hint={`${fmtInt(sel.daily_emails)} / sending day`} />
             <Metric label="Accounts required" value={fmtInt(sel.required_total)} hint={`${fmtInt(sel.required_active)} active + ${fmtInt(sel.required_backup)} backup`} />
             <Metric
@@ -472,7 +535,7 @@ export function ForecastPlanner({
 
       {/* 4. Scenarios */}
       <Section
-        title="4. Positive reply rate scenarios"
+        title={detailed ? "4. Reply rate scenarios" : "4. Positive reply rate scenarios"}
         subtitle="Everything needed to hit the meeting target at each reply rate. Click a row to make it the planning rate."
         actions={
           canEdit && (
