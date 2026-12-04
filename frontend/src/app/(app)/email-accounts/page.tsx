@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Badge,
   Button,
@@ -12,34 +12,337 @@ import {
   Input,
   PageHeader,
   Select,
-  Spinner,
+  Skeleton,
+  StatCard,
   Table,
-  Tabs,
   Td,
   Th,
-  Toggle,
 } from "@/components/ui";
 import { Icon } from "@/components/icons";
 import { api, ApiError } from "@/lib/api";
+import { date, dateTime, label, num } from "@/lib/format";
 import { useAuth } from "@/lib/auth";
-import type {
-  InstantlyAccountDetail,
-  InstantlyAccountRow,
-  InstantlyListResponse,
-  InstantlyTag,
-  InstantlyWorkspaceRef,
-  Tone,
-} from "@/lib/types";
+import { useWorkspace } from "@/lib/workspace";
+import {
+  BATCH_STATE,
+  DEFAULT_THRESHOLDS,
+  NO_BATCH,
+  OP_RUNNING,
+  PROVIDER_LABEL,
+  batchStats,
+  warmupDays,
+  type BatchStats,
+  type BmMailbox,
+  type BmOverview,
+  type Op,
+} from "@/lib/batches";
 
-const STATUS_OPTIONS: { value: string; label: string }[] = [
-  { value: "", label: "All statuses" },
-  { value: "1", label: "Active" },
-  { value: "2", label: "Paused" },
-  { value: "-1", label: "Connection error" },
-  { value: "-3", label: "Sending error" },
-  { value: "-2", label: "Soft bounce error" },
-  { value: "3", label: "Maintenance" },
-];
+/* ---------------------------------- helpers --------------------------------- */
+
+const DAY = 86_400_000;
+
+/** One value if every mailbox agrees, a range if numbers differ, "Mixed" otherwise. */
+function summarize<T extends string | number | boolean>(
+  values: (T | null | undefined)[],
+  fmt: (v: T) => string = (v) => String(v),
+): { text: string; uniform: T | null } {
+  const known = values.filter((v): v is T => v !== null && v !== undefined);
+  if (!known.length) return { text: "—", uniform: null };
+  const uniq = Array.from(new Set(known));
+  if (uniq.length === 1) {
+    const note = known.length < values.length ? ` (${values.length - known.length} unknown)` : "";
+    return { text: fmt(uniq[0]) + note, uniform: uniq[0] };
+  }
+  if (uniq.every((v) => typeof v === "number")) {
+    const ns = uniq as number[];
+    return { text: `Mixed: ${fmt(Math.min(...ns) as T)} – ${fmt(Math.max(...ns) as T)}`, uniform: null };
+  }
+  return { text: `Mixed (${uniq.map((v) => fmt(v)).join(" / ")})`, uniform: null };
+}
+
+function boxesOf(o: BmOverview, id: string): BmMailbox[] {
+  return id === NO_BATCH ? o.mailboxes.filter((m) => !m.tag_ids.length) : o.mailboxes.filter((m) => m.tag_ids.includes(id));
+}
+
+interface TagExtra {
+  firstStart: string | null;
+  lastStart: string | null;
+  minDays: number | null;
+  maxDays: number | null;
+  minScore: number | null;
+  maxScore: number | null;
+}
+
+function extras(boxes: BmMailbox[], now: number): TagExtra {
+  const starts = boxes
+    .map((m) => m.warmup_started_at)
+    .filter((s): s is string => !!s && Number.isFinite(Date.parse(s)))
+    .sort((a, b) => Date.parse(a) - Date.parse(b));
+  const days = boxes.map((m) => warmupDays(m, now)).filter((d): d is number => d != null);
+  const scores = boxes.map((m) => m.warmup_score).filter((s): s is number => typeof s === "number");
+  return {
+    firstStart: starts[0] ?? null,
+    lastStart: starts[starts.length - 1] ?? null,
+    minDays: days.length ? Math.min(...days) : null,
+    maxDays: days.length ? Math.max(...days) : null,
+    minScore: scores.length ? Math.min(...scores) : null,
+    maxScore: scores.length ? Math.max(...scores) : null,
+  };
+}
+
+const daysAgo = (iso: string | null, now: number) =>
+  iso ? Math.max(0, Math.floor((now - Date.parse(iso)) / DAY)) : null;
+
+/* ----------------------------------- page ----------------------------------- */
+
+export default function DashboardPage() {
+  const { user } = useAuth();
+  const canEdit = !!user && user.role !== "viewer";
+
+  const { workspaces, workspaceId: ws, current, loading: wsLoading, error: wsError } = useWorkspace();
+
+  const [overview, setOverview] = useState<BmOverview | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [reload, setReload] = useState<{ n: number; fresh: boolean }>({ n: 0, fresh: false });
+
+  const [search, setSearch] = useState("");
+  const [openTag, setOpenTag] = useState<string | null>(null);
+
+  // Switching workspace (header switcher) closes the open tag and clears the search.
+  const [shownWs, setShownWs] = useState(ws);
+  if (ws !== shownWs) {
+    setShownWs(ws);
+    setOpenTag(null);
+    setSearch("");
+  }
+
+  // Load the workspace's tags + per-tag mailbox stats (live from Instantly, cached 5 min server-side).
+  useEffect(() => {
+    if (!ws) return;
+    let cancelled = false;
+    const run = async () => {
+      setLoading(true);
+      setError(null);
+      try {
+        const r = await api.get<{ data: BmOverview }>(
+          `/instantly/workspaces/${ws}/batch-overview${reload.fresh ? "?refresh=1" : ""}`,
+        );
+        if (!cancelled) setOverview(r.data);
+      } catch (e) {
+        if (!cancelled) {
+          setOverview(null);
+          setError(e instanceof ApiError ? e.message : "Failed to load batches");
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    };
+    run();
+    return () => {
+      cancelled = true;
+    };
+  }, [ws, reload]);
+
+  const now = useMemo(() => (overview ? Date.parse(overview.fetched_at) || 0 : 0), [overview]);
+  const stats = useMemo(() => (overview ? batchStats(overview, DEFAULT_THRESHOLDS, now) : []), [overview, now]);
+  const extraById = useMemo(() => {
+    const m = new Map<string, TagExtra>();
+    if (overview) for (const s of stats) m.set(s.id, extras(boxesOf(overview, s.id), now));
+    return m;
+  }, [overview, stats, now]);
+
+  const visible = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return q ? stats.filter((s) => s.label.toLowerCase().includes(q)) : stats;
+  }, [stats, search]);
+
+  const totals = useMemo(() => {
+    const boxes = overview?.mailboxes ?? [];
+    return {
+      total: boxes.length,
+      active: boxes.filter((m) => m.status === 1).length,
+      paused: boxes.filter((m) => m.status === 2).length,
+      errors: boxes.filter((m) => (m.status ?? 1) < 0 || (m.warmup_status ?? 0) < 0).length,
+      tags: overview?.tags.length ?? 0,
+    };
+  }, [overview]);
+
+  const refresh = () => setReload((r) => ({ n: r.n + 1, fresh: true }));
+  const wsName = current?.name ?? "";
+  const opened = stats.find((s) => s.id === openTag) ?? null;
+
+  return (
+    <div>
+      <PageHeader
+        title="Dashboard"
+        subtitle="Pick a workspace to see its tags. Open a tag to see its mailbox count, warmup history and settings, and change every mailbox in it at once."
+        actions={
+          <div className="flex items-center gap-3">
+            {overview && (
+              <span className="hidden text-xs text-[var(--text-faint)] md:inline">
+                {loading ? "Refreshing…" : `Updated ${dateTime(overview.fetched_at)}`}
+              </span>
+            )}
+            <Button onClick={refresh} disabled={!ws || loading}>
+              <Icon name="refresh" size={14} className={loading ? "animate-spin" : ""} /> Refresh
+            </Button>
+          </div>
+        }
+      />
+
+      {(wsError || error) && (
+        <div className="mb-4">
+          <ErrorNote message={(wsError || error)!} />
+        </div>
+      )}
+
+      {wsLoading ? (
+        <DashboardSkeleton />
+      ) : workspaces.length === 0 ? (
+        <EmptyState
+          icon="integrations"
+          title="No connected workspaces"
+          hint="Connect an Instantly workspace under Integrations to see its tags here."
+        />
+      ) : loading && !overview ? (
+        <div>
+          <DashboardSkeleton />
+          <p className="mt-3 text-center text-xs text-[var(--text-muted)]">
+            Loading tags from Instantly. The first load can take about 15 seconds.
+          </p>
+        </div>
+      ) : overview ? (
+        <>
+          <div className="mb-5 grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
+            <StatCard label="Tags" value={num(totals.tags)} icon="tag" hint={wsName} />
+            <StatCard label="Mailboxes" value={num(totals.total)} icon="mail" hint="Across every tag" />
+            <StatCard
+              label="Active"
+              value={num(totals.active)}
+              icon="play"
+              tone="ok"
+              hint={totals.total ? `${Math.round((totals.active / totals.total) * 100)}% of mailboxes` : undefined}
+            />
+            <StatCard label="Paused" value={num(totals.paused)} icon="pause" hint="Not sending" />
+            <StatCard
+              label="In error"
+              value={num(totals.errors)}
+              icon="problems"
+              tone={totals.errors ? "bad" : undefined}
+              hint={totals.errors ? "Need reconnecting or a fix" : "None, all healthy"}
+            />
+          </div>
+
+          <div className="mb-3 flex items-center gap-2">
+            <div className="relative">
+              <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-faint)]">
+                <Icon name="search" size={15} />
+              </span>
+              <Input
+                placeholder="Search tags…"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                className="w-64 pl-8"
+              />
+            </div>
+            <span className="ml-auto hidden text-xs text-[var(--text-muted)] sm:inline">
+              {visible.length === stats.length ? `${num(stats.length)} tags` : `${num(visible.length)} of ${num(stats.length)} tags`} · click a tag to manage it
+            </span>
+          </div>
+
+          {visible.length === 0 ? (
+            <EmptyState
+              icon="tag"
+              title={search ? "No matching tags" : "No tags yet"}
+              hint={search ? "No tag matches your search." : "Tag mailboxes in Instantly (or under Batches) to group them here."}
+            />
+          ) : (
+            <Table>
+              <thead>
+                <tr>
+                  <Th>Tag</Th>
+                  <Th className="text-right">Mailboxes</Th>
+                  <Th className="text-right">Active</Th>
+                  <Th className="text-right">Paused</Th>
+                  <Th className="text-right">Errors</Th>
+                  <Th className="text-right">Warmup on</Th>
+                  <Th className="text-right">Avg warmup score</Th>
+                  <Th>Warming since</Th>
+                  <Th className="text-right">Days warming</Th>
+                  <Th className="text-right">Daily capacity</Th>
+                  <Th>Status</Th>
+                </tr>
+              </thead>
+              <tbody>
+                {visible.map((s) => {
+                  const x = extraById.get(s.id);
+                  const st = BATCH_STATE[s.state];
+                  return (
+                    <tr
+                      key={s.id}
+                      onClick={() => setOpenTag(s.id)}
+                      className="cursor-pointer transition-colors hover:bg-[var(--surface-2)]"
+                    >
+                      <Td className="font-medium">
+                        <span className="inline-flex items-center gap-2">
+                          <span className="flex h-6 w-6 items-center justify-center rounded-md bg-[var(--accent-soft)] text-[var(--accent-text)]">
+                            <Icon name="tag" size={13} />
+                          </span>
+                          {s.label}
+                        </span>
+                      </Td>
+                      <Td className="text-right tabular-nums">{num(s.total)}</Td>
+                      <Td className="text-right tabular-nums text-[var(--ok)]">{num(s.active)}</Td>
+                      <Td className="text-right tabular-nums">{s.paused ? num(s.paused) : "—"}</Td>
+                      <Td className={`text-right tabular-nums ${s.errors ? "font-medium text-[var(--bad)]" : ""}`}>
+                        {s.errors ? num(s.errors) : "—"}
+                      </Td>
+                      <Td className="text-right tabular-nums">
+                        {num(s.warmupOn)}/{num(s.total)}
+                      </Td>
+                      <Td className="text-right">
+                        <ScoreBar score={s.avgScore} />
+                      </Td>
+                      <Td className="text-[var(--text-muted)]">{date(x?.firstStart)}</Td>
+                      <Td className="text-right tabular-nums">{s.medianDays != null ? `${s.medianDays}d` : "—"}</Td>
+                      <Td className="text-right tabular-nums">{num(s.capacity)}/day</Td>
+                      <Td>
+                        <span title={st.hint}>
+                          <Badge tone={st.tone}>{st.label}</Badge>
+                        </span>
+                      </Td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </Table>
+          )}
+        </>
+      ) : null}
+
+      {opened && overview && (
+        <TagDrawer
+          key={opened.id}
+          ws={ws}
+          wsName={wsName}
+          stats={opened}
+          extra={extraById.get(opened.id)!}
+          boxes={boxesOf(overview, opened.id)}
+          now={now}
+          canEdit={canEdit}
+          onClose={() => setOpenTag(null)}
+          onApplied={refresh}
+        />
+      )}
+    </div>
+  );
+}
+
+/* -------------------------------- tag drawer -------------------------------- */
+
+type Step = { action: string; value: string | null; label: string };
+type StepState = Step & { op?: Op; error?: string };
 
 const INCREMENT_OPTIONS = [
   { value: "disabled", label: "Disabled (full limit day one)" },
@@ -50,753 +353,428 @@ const INCREMENT_OPTIONS = [
   { value: "4", label: "4 (max)" },
 ];
 
-type FormState = {
+interface Form {
   daily_limit: string;
   sending_gap: string;
-  enable_slow_ramp: boolean;
-  reply_to: string;
-  inbox_placement_test_limit: string;
-  tracking_domain_name: string;
-  first_name: string;
-  last_name: string;
+  enable_slow_ramp: string;
   warmup_limit: string;
   warmup_increment: string;
   warmup_reply_rate: string;
-};
-
-function initForm(d: InstantlyAccountDetail): FormState {
-  return {
-    daily_limit: d.daily_limit?.toString() ?? "",
-    sending_gap: d.sending_gap?.toString() ?? "",
-    enable_slow_ramp: !!d.enable_slow_ramp,
-    reply_to: d.reply_to ?? "",
-    inbox_placement_test_limit: d.inbox_placement_test_limit?.toString() ?? "",
-    tracking_domain_name: d.tracking_domain_name ?? "",
-    first_name: d.first_name ?? "",
-    last_name: d.last_name ?? "",
-    warmup_limit: d.warmup_limit?.toString() ?? "",
-    warmup_increment: d.warmup_increment ?? "",
-    warmup_reply_rate: d.warmup_reply_rate?.toString() ?? "",
-  };
 }
 
-const toNum = (s: string): number | null => (s.trim() === "" ? null : Number(s));
-const toStr = (s: string): string | null => (s.trim() === "" ? null : s.trim());
-
-export default function EmailAccountsPage() {
-  const { user } = useAuth();
-  const canEdit = !!user && user.role !== "viewer";
-
-  const [workspaces, setWorkspaces] = useState<InstantlyWorkspaceRef[]>([]);
-  const [ws, setWs] = useState<string>("");
-  const [wsLoading, setWsLoading] = useState(true);
-  const [wsError, setWsError] = useState<string | null>(null);
-
-  const [tags, setTags] = useState<InstantlyTag[]>([]);
-
-  const [rows, setRows] = useState<InstantlyAccountRow[]>([]);
-  const [cursor, setCursor] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [listError, setListError] = useState<string | null>(null);
-
-  // filters
-  const [search, setSearch] = useState("");
-  const [debouncedSearch, setDebouncedSearch] = useState("");
-  const [statusFilter, setStatusFilter] = useState("");
-  const [tagFilter, setTagFilter] = useState("");
-  const [typeFilter, setTypeFilter] = useState("");
-
-  // drawer
-  const [openEmail, setOpenEmail] = useState<string | null>(null);
-
-  // load workspaces once
-  useEffect(() => {
-    let cancelled = false;
-    const run = async () => {
-      try {
-        const r = await api.get<{ data: InstantlyWorkspaceRef[] }>("/instantly/workspaces");
-        if (cancelled) return;
-        setWorkspaces(r.data);
-        if (r.data.length) setWs((cur) => cur || r.data[0].workspace_id);
-      } catch (e) {
-        if (!cancelled) setWsError(e instanceof ApiError ? e.message : "Failed to load workspaces");
-      } finally {
-        if (!cancelled) setWsLoading(false);
-      }
-    };
-    run();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  // debounce search
-  useEffect(() => {
-    const t = setTimeout(() => setDebouncedSearch(search), 400);
-    return () => clearTimeout(t);
-  }, [search]);
-
-  // load tags when workspace changes
-  useEffect(() => {
-    if (!ws) return;
-    let cancelled = false;
-    const run = async () => {
-      setTags([]);
-      setTagFilter("");
-      try {
-        const r = await api.get<{ data: InstantlyTag[] }>(`/instantly/workspaces/${ws}/tags`);
-        if (!cancelled) setTags(r.data);
-      } catch {
-        if (!cancelled) setTags([]);
-      }
-    };
-    run();
-    return () => {
-      cancelled = true;
-    };
-  }, [ws]);
-
-  const buildQuery = useCallback(
-    (startingAfter?: string | null) => {
-      const p = new URLSearchParams({ limit: "100" });
-      if (debouncedSearch) p.set("search", debouncedSearch);
-      if (statusFilter) p.set("status", statusFilter);
-      if (tagFilter) p.set("tag_ids", tagFilter);
-      if (startingAfter) p.set("starting_after", startingAfter);
-      return p.toString();
-    },
-    [debouncedSearch, statusFilter, tagFilter],
-  );
-
-  // (re)load first page when workspace or server-side filters change
-  useEffect(() => {
-    if (!ws) return;
-    let cancelled = false;
-    const run = async () => {
-      setLoading(true);
-      setListError(null);
-      setRows([]);
-      setCursor(null);
-      try {
-        const r = await api.get<InstantlyListResponse>(
-          `/instantly/workspaces/${ws}/accounts?${buildQuery()}`,
-        );
-        if (cancelled) return;
-        setRows(r.items);
-        setCursor(r.next);
-      } catch (e) {
-        if (!cancelled) setListError(e instanceof ApiError ? e.message : "Failed to load accounts");
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    };
-    run();
-    return () => {
-      cancelled = true;
-    };
-  }, [ws, buildQuery]);
-
-  const loadMore = () => {
-    if (!ws || !cursor) return;
-    setLoadingMore(true);
-    api
-      .get<InstantlyListResponse>(`/instantly/workspaces/${ws}/accounts?${buildQuery(cursor)}`)
-      .then((r) => {
-        setRows((prev) => [...prev, ...r.items]);
-        setCursor(r.next);
-      })
-      .catch((e) => setListError(e instanceof ApiError ? e.message : "Failed to load more"))
-      .finally(() => setLoadingMore(false));
-  };
-
-  // client-side type filter (provider type is ambiguous to filter server-side)
-  const typeOptions = useMemo(
-    () => Array.from(new Set(rows.map((r) => r.type_label))).sort(),
-    [rows],
-  );
-  const visibleRows = useMemo(
-    () => (typeFilter ? rows.filter((r) => r.type_label === typeFilter) : rows),
-    [rows, typeFilter],
-  );
-
-  const patchRow = useCallback((d: InstantlyAccountDetail) => {
-    setRows((prev) =>
-      prev.map((r) =>
-        r.email === d.email
-          ? {
-              ...r,
-              status: d.status,
-              status_label: d.status_label,
-              status_tone: d.status_tone,
-              warmup_status: d.warmup_status,
-              warmup_score: d.warmup_score,
-              daily_limit: d.daily_limit,
-              first_name: d.first_name,
-              last_name: d.last_name,
-            }
-          : r,
-      ),
-    );
-  }, []);
-
-  const wsName = workspaces.find((w) => w.workspace_id === ws)?.name ?? "";
-
-  return (
-    <div>
-      <PageHeader
-        title="Email Accounts"
-        subtitle="Live view of Instantly mailboxes by tag. Edits are written directly to Instantly and recorded in Audit Logs."
-      />
-
-      {wsError && <ErrorNote message={wsError} />}
-
-      {/* Toolbar */}
-      <div className="mb-4 flex flex-wrap items-center gap-2">
-        <Select
-          value={ws}
-          onChange={(e) => setWs(e.target.value)}
-          className="w-auto min-w-[200px]"
-        >
-          {wsLoading ? (
-            <option value="">Loading workspaces…</option>
-          ) : workspaces.length === 0 ? (
-            <option value="">No connected workspaces</option>
-          ) : null}
-          {workspaces.map((w) => (
-            <option key={w.workspace_id} value={w.workspace_id}>
-              {w.name} ({w.code})
-            </option>
-          ))}
-        </Select>
-
-        <div className="relative">
-          <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-faint)]">
-            <Icon name="search" size={15} />
-          </span>
-          <Input
-            placeholder="Search email…"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            className="w-56 pl-8"
-          />
-        </div>
-
-        <Select value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)} className="w-auto">
-          <option value="">All types</option>
-          {typeOptions.map((t) => (
-            <option key={t} value={t}>
-              {t}
-            </option>
-          ))}
-        </Select>
-
-        <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="w-auto">
-          {STATUS_OPTIONS.map((o) => (
-            <option key={o.value} value={o.value}>
-              {o.label}
-            </option>
-          ))}
-        </Select>
-
-        <Select value={tagFilter} onChange={(e) => setTagFilter(e.target.value)} className="w-auto">
-          <option value="">All tags</option>
-          {tags.map((t) => (
-            <option key={t.id} value={t.id}>
-              {t.label}
-            </option>
-          ))}
-        </Select>
-
-        <div className="ml-auto text-xs text-[var(--text-muted)]">
-          {loading
-            ? "Loading…"
-            : typeFilter
-              ? `${visibleRows.length} of ${rows.length} loaded`
-              : `${rows.length} loaded${cursor ? " · more available" : ""}`}
-        </div>
-      </div>
-
-      {listError && <ErrorNote message={listError} />}
-
-      {wsLoading || loading ? (
-        <Spinner />
-      ) : workspaces.length === 0 ? (
-        <EmptyState
-          title="No connected workspaces"
-          hint="Connect an Instantly workspace under Integrations first."
-        />
-      ) : visibleRows.length === 0 ? (
-        <EmptyState title="No accounts match" hint="Try a different workspace, tag, or filter." />
-      ) : (
-        <>
-          <Table>
-            <thead>
-              <tr>
-                <Th>Email</Th>
-                <Th>Tags</Th>
-                <Th>Type</Th>
-                <Th>Warmup</Th>
-                <Th>Daily</Th>
-                <Th>Status</Th>
-              </tr>
-            </thead>
-            <tbody>
-              {visibleRows.map((r) => (
-                <tr
-                  key={r.email}
-                  onClick={() => setOpenEmail(r.email)}
-                  className="cursor-pointer hover:bg-[var(--surface-2)]"
-                >
-                  <Td className="font-medium">{r.email}</Td>
-                  <Td>
-                    <div className="flex flex-wrap gap-1">
-                      {r.tags.length === 0 ? (
-                        <span className="text-[var(--text-faint)]">—</span>
-                      ) : (
-                        r.tags.map((t) => (
-                          <Badge key={t.id} tone="info">
-                            <Icon name="tag" size={11} />
-                            {t.label}
-                          </Badge>
-                        ))
-                      )}
-                    </div>
-                  </Td>
-                  <Td className="text-[var(--text-muted)]">{r.type_label}</Td>
-                  <Td className="tabular-nums text-[var(--text-muted)]">
-                    {r.warmup_score != null ? `${r.warmup_score}%` : "—"}
-                  </Td>
-                  <Td className="tabular-nums text-[var(--text-muted)]">
-                    {r.daily_limit ?? "—"}
-                  </Td>
-                  <Td>
-                    <Badge tone={r.status_tone as Tone}>{r.status_label}</Badge>
-                  </Td>
-                </tr>
-              ))}
-            </tbody>
-          </Table>
-
-          {cursor && (
-            <div className="mt-4 flex flex-col items-center gap-1.5">
-              <Button onClick={loadMore} disabled={loadingMore}>
-                {loadingMore ? "Loading…" : "Load more"}
-              </Button>
-              {typeFilter && (
-                <span className="text-[11px] text-[var(--text-faint)]">
-                  The type filter applies to loaded rows only — load more to include later pages.
-                </span>
-              )}
-            </div>
-          )}
-        </>
-      )}
-
-      {openEmail && (
-        <AccountDrawer
-          ws={ws}
-          wsName={wsName}
-          email={openEmail}
-          canEdit={canEdit}
-          onClose={() => setOpenEmail(null)}
-          onChanged={patchRow}
-        />
-      )}
-    </div>
-  );
-}
-
-/* -------------------------------------------------------------------------- */
-
-function AccountDrawer({
+function TagDrawer({
   ws,
   wsName,
-  email,
+  stats: s,
+  extra: x,
+  boxes,
+  now,
   canEdit,
   onClose,
-  onChanged,
+  onApplied,
 }: {
   ws: string;
   wsName: string;
-  email: string;
+  stats: BatchStats;
+  extra: TagExtra;
+  boxes: BmMailbox[];
+  now: number;
   canEdit: boolean;
   onClose: () => void;
-  onChanged: (d: InstantlyAccountDetail) => void;
+  onApplied: () => void;
 }) {
-  const [detail, setDetail] = useState<InstantlyAccountDetail | null>(null);
-  const [form, setForm] = useState<FormState | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [tab, setTab] = useState("settings");
-  const [saving, setSaving] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState<{ tone: "ok" | "bad"; msg: string } | null>(null);
-
-  const apply = useCallback(
-    (d: InstantlyAccountDetail) => {
-      setDetail(d);
-      setForm(initForm(d));
-      onChanged(d);
-    },
-    [onChanged],
+  const cur = useMemo(
+    () => ({
+      daily_limit: summarize(boxes.map((m) => m.daily_limit)),
+      sending_gap: summarize(boxes.map((m) => m.sending_gap), (v) => `${v} min`),
+      enable_slow_ramp: summarize(boxes.map((m) => m.enable_slow_ramp), (v) => (v ? "On" : "Off")),
+      warmup_limit: summarize(boxes.map((m) => m.warmup_limit)),
+      warmup_increment: summarize(boxes.map((m) => m.warmup_increment)),
+      warmup_reply_rate: summarize(boxes.map((m) => m.warmup_reply_rate), (v) => `${v}%`),
+    }),
+    [boxes],
   );
 
-  const reload = useCallback(() => {
-    setLoading(true);
-    setError(null);
-    api
-      .get<{ data: InstantlyAccountDetail }>(
-        `/instantly/workspaces/${ws}/account?email=${encodeURIComponent(email)}`,
-      )
-      .then((r) => apply(r.data))
-      .catch((e) => setError(e instanceof ApiError ? e.message : "Failed to load account"))
-      .finally(() => setLoading(false));
-  }, [ws, email, apply]);
+  const initial: Form = useMemo(
+    () => ({
+      daily_limit: cur.daily_limit.uniform?.toString() ?? "",
+      sending_gap: cur.sending_gap.uniform?.toString() ?? "",
+      enable_slow_ramp: cur.enable_slow_ramp.uniform == null ? "" : String(cur.enable_slow_ramp.uniform),
+      warmup_limit: cur.warmup_limit.uniform?.toString() ?? "",
+      warmup_increment: cur.warmup_increment.uniform?.toString() ?? "",
+      warmup_reply_rate: cur.warmup_reply_rate.uniform?.toString() ?? "",
+    }),
+    [cur],
+  );
+  const [form, setForm] = useState<Form>(initial);
+  const set = (k: keyof Form, v: string) => setForm((f) => ({ ...f, [k]: v }));
 
+  const [pending, setPending] = useState<Step[] | null>(null); // awaiting confirmation
+  const [steps, setSteps] = useState<StepState[]>([]);
+  const [running, setRunning] = useState(false);
+  const alive = useRef(true);
   useEffect(() => {
-    let cancelled = false;
-    const run = async () => {
-      setLoading(true);
-      setError(null);
-      try {
-        const r = await api.get<{ data: InstantlyAccountDetail }>(
-          `/instantly/workspaces/${ws}/account?email=${encodeURIComponent(email)}`,
-        );
-        if (!cancelled) apply(r.data);
-      } catch (e) {
-        if (!cancelled) setError(e instanceof ApiError ? e.message : "Failed to load account");
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    };
-    run();
+    alive.current = true;
     return () => {
-      cancelled = true;
+      alive.current = false;
     };
-  }, [ws, email, apply]);
+  }, []);
 
-  const set = (k: keyof FormState, v: string | boolean) =>
-    setForm((f) => (f ? { ...f, [k]: v } : f));
-
-  const handleSave = async () => {
-    if (!detail || !form) return;
-    const payload: Record<string, unknown> = { email: detail.email };
-
-    if (toNum(form.daily_limit) !== (detail.daily_limit ?? null))
-      payload.daily_limit = toNum(form.daily_limit);
-    if (toNum(form.sending_gap) !== (detail.sending_gap ?? null))
-      payload.sending_gap = toNum(form.sending_gap);
-    if (form.enable_slow_ramp !== !!detail.enable_slow_ramp)
-      payload.enable_slow_ramp = form.enable_slow_ramp;
-    if (toStr(form.reply_to) !== (detail.reply_to ?? null))
-      payload.reply_to = toStr(form.reply_to);
-    if (toNum(form.inbox_placement_test_limit) !== (detail.inbox_placement_test_limit ?? null))
-      payload.inbox_placement_test_limit = toNum(form.inbox_placement_test_limit);
-    if (toStr(form.tracking_domain_name) !== (detail.tracking_domain_name ?? null))
-      payload.tracking_domain_name = toStr(form.tracking_domain_name);
-    if (toStr(form.first_name) !== (detail.first_name ?? null))
-      payload.first_name = toStr(form.first_name);
-    if (toStr(form.last_name) !== (detail.last_name ?? null))
-      payload.last_name = toStr(form.last_name);
-    if (toNum(form.warmup_limit) !== (detail.warmup_limit ?? null))
-      payload.warmup_limit = toNum(form.warmup_limit);
-    if (form.warmup_increment !== "" && form.warmup_increment !== (detail.warmup_increment ?? ""))
-      payload.warmup_increment = form.warmup_increment;
-    if (toNum(form.warmup_reply_rate) !== (detail.warmup_reply_rate ?? null))
-      payload.warmup_reply_rate = toNum(form.warmup_reply_rate);
-
-    if (Object.keys(payload).length <= 1) {
-      setNotice({ tone: "bad", msg: "No changes to save." });
-      return;
+  const providers = useMemo(() => {
+    const c = new Map<string, number>();
+    for (const m of boxes) {
+      const k = PROVIDER_LABEL[String(m.provider_code)] ?? "Other";
+      c.set(k, (c.get(k) ?? 0) + 1);
     }
+    return Array.from(c.entries()).sort((a, b) => b[1] - a[1]);
+  }, [boxes]);
 
-    setSaving(true);
-    setNotice(null);
-    try {
-      const r = await api.patch<{ message: string; data: InstantlyAccountDetail }>(
-        `/instantly/workspaces/${ws}/account`,
-        payload,
-      );
-      apply(r.data);
-      setNotice({ tone: "ok", msg: r.message });
-    } catch (e) {
-      setNotice({ tone: "bad", msg: e instanceof ApiError ? e.message : "Save failed" });
-    } finally {
-      setSaving(false);
-    }
+  // Whole tag → filter by tag id on the server; the "(no batch)" group has no tag, so send its emails.
+  const target = useMemo(
+    () =>
+      s.id === NO_BATCH
+        ? { scope: "emails" as const, emails: boxes.map((m) => m.email) }
+        : { scope: "filter" as const, filter: { tag_ids: s.id } },
+    [s.id, boxes],
+  );
+
+  const changedSteps = (): Step[] => {
+    const out: Step[] = [];
+    const add = (k: keyof Form, action: string, text: string) => {
+      if (form[k] !== "" && form[k] !== initial[k]) out.push({ action, value: form[k], label: `${text} → ${form[k]}` });
+    };
+    add("daily_limit", "daily_limit", "Daily sending limit");
+    add("sending_gap", "sending_gap", "Sending gap (min)");
+    if (form.enable_slow_ramp !== "" && form.enable_slow_ramp !== initial.enable_slow_ramp)
+      out.push({
+        action: "enable_slow_ramp",
+        value: form.enable_slow_ramp,
+        label: `Slow ramp → ${form.enable_slow_ramp === "true" ? "On" : "Off"}`,
+      });
+    add("warmup_limit", "warmup_limit", "Warmup daily limit");
+    add("warmup_increment", "warmup_increment", "Warmup increase per day");
+    add("warmup_reply_rate", "warmup_reply_rate", "Warmup reply rate %");
+    return out;
   };
 
-  const doAction = async (
-    path: string,
-    body: Record<string, unknown>,
-    optimistic?: () => void,
-  ) => {
-    setBusy(true);
-    setNotice(null);
-    try {
-      const r = await api.post<{ message: string; data: unknown }>(
-        `/instantly/workspaces/${ws}/account/${path}`,
-        { email, ...body },
-      );
-      setNotice({ tone: "ok", msg: r.message });
-      optimistic?.();
-      if (path === "warmup") {
-        // async job on Instantly's side — refresh shortly
-        setTimeout(reload, 1800);
-      } else {
-        apply(r.data as InstantlyAccountDetail);
+  const waitFor = useCallback(async (op: Op, onTick: (o: Op) => void): Promise<Op> => {
+    let o = op;
+    while (alive.current && OP_RUNNING.includes(o.status)) {
+      await new Promise((r) => setTimeout(r, 2500));
+      try {
+        o = (await api.get<{ data: Op }>(`/mailbox-operations/${o.id}`)).data;
+        onTick(o);
+      } catch {
+        /* keep polling */
       }
-    } catch (e) {
-      setNotice({ tone: "bad", msg: e instanceof ApiError ? e.message : "Action failed" });
-    } finally {
-      setBusy(false);
+    }
+    return o;
+  }, []);
+
+  // Run each change as one bulk operation, one after another (keeps Instantly rate limits happy).
+  const runSteps = async (list: Step[]) => {
+    setPending(null);
+    setRunning(true);
+    setSteps(list.map((x) => ({ ...x })));
+    for (let i = 0; i < list.length && alive.current; i++) {
+      const patch = (p: Partial<StepState>) =>
+        setSteps((arr) => arr.map((st, j) => (j === i ? { ...st, ...p } : st)));
+      try {
+        const r = await api.post<{ data: Op }>(`/instantly/workspaces/${ws}/bulk`, {
+          action: list[i].action,
+          value: list[i].value,
+          ...target,
+          dry_run: false,
+        });
+        patch({ op: r.data });
+        await waitFor(r.data, (o) => patch({ op: o }));
+      } catch (e) {
+        patch({ error: e instanceof ApiError ? e.message : "Failed" });
+      }
+    }
+    if (alive.current) {
+      setRunning(false);
+      onApplied();
     }
   };
 
-  const paused = detail?.status === 2;
-  const warmupOn = detail?.warmup_status === 1;
-
-  const headerActions =
-    canEdit && detail ? (
-      <Button
-        size="sm"
-        variant={paused ? "primary" : "default"}
-        disabled={busy}
-        onClick={() => doAction(paused ? "resume" : "pause", {})}
-      >
-        <Icon name={paused ? "play" : "pause"} size={14} />
-        {paused ? "Resume" : "Pause"}
-      </Button>
-    ) : null;
+  const changes = changedSteps();
+  const st = BATCH_STATE[s.state];
 
   return (
     <Drawer
       open
       onClose={onClose}
-      title={email}
-      subtitle={wsName}
-      actions={headerActions}
+      title={
+        <span className="inline-flex items-center gap-2">
+          <Icon name="tag" size={15} /> {s.label}
+        </span>
+      }
+      subtitle={`${wsName} · ${num(s.total)} mailboxes`}
+      actions={<Badge tone={st.tone}>{st.label}</Badge>}
       footer={
-        canEdit && detail ? (
-          <div className="flex items-center justify-between gap-3">
-            <span className="text-[11px] text-[var(--text-faint)]">
-              Writes directly to Instantly · logged to Audit Logs
-            </span>
-            <Button variant="primary" onClick={handleSave} disabled={saving}>
-              {saving ? "Saving…" : "Save changes"}
-            </Button>
-          </div>
-        ) : !canEdit ? (
-          <span className="text-[11px] text-[var(--text-faint)]">
-            Read-only — your role can view but not edit accounts.
-          </span>
-        ) : null
+        <span className="text-[11px] text-[var(--text-faint)]">
+          {canEdit
+            ? "Changes apply to every mailbox in this tag, directly in Instantly · logged to Audit Logs"
+            : "Read-only — your role can view but not edit."}
+        </span>
       }
     >
-      {loading ? (
-        <Spinner />
-      ) : error ? (
-        <ErrorNote message={error} />
-      ) : detail && form ? (
-        <div className="space-y-4">
-          {notice && (
-            <div
-              className={`rounded-lg border px-3 py-2 text-sm ${
-                notice.tone === "ok"
-                  ? "border-[var(--ok)] bg-[var(--ok-bg)] text-[var(--ok)]"
-                  : "border-[var(--bad)] bg-[var(--bad-bg)] text-[var(--bad)]"
-              }`}
-            >
-              {notice.msg}
-            </div>
-          )}
-
-          {/* status strip */}
-          <div className="flex flex-wrap items-center gap-2">
-            <Badge tone={detail.status_tone as Tone}>{detail.status_label}</Badge>
-            <Badge tone={detail.warmup_status_tone as Tone}>
-              <Icon name="flame" size={11} /> Warmup {detail.warmup_status_label}
-            </Badge>
-            <Badge tone="neutral">{detail.type_label}</Badge>
-            {detail.warmup_score != null && (
-              <span className="text-xs text-[var(--text-muted)]">
-                Warmup score <span className="font-medium text-[var(--text)]">{detail.warmup_score}%</span>
-              </span>
-            )}
-          </div>
-
-          <Tabs
-            tabs={[
-              { id: "settings", label: "Settings" },
-              { id: "warmup", label: "Warmup" },
-            ]}
-            active={tab}
-            onChange={setTab}
+      <div className="space-y-5">
+        {/* Key numbers */}
+        <div className="grid grid-cols-2 gap-3">
+          <Stat label="Mailboxes" value={num(s.total)} hint={`${num(s.active)} active · ${num(s.paused)} paused`} />
+          <Stat
+            label="Errors"
+            value={num(s.errors)}
+            tone={s.errors ? "bad" : undefined}
+            hint={s.total ? `${s.errorPct.toFixed(0)}% of mailboxes` : undefined}
           />
-
-          {tab === "settings" && (
-            <div className="space-y-5">
-              <Card className="space-y-4 p-4">
-                <div className="text-sm font-semibold">Campaign settings</div>
-                <div className="grid grid-cols-2 gap-4">
-                  <Field label="Daily campaign limit" hint="Max campaign emails per day">
-                    <Input
-                      type="number"
-                      min={0}
-                      value={form.daily_limit}
-                      disabled={!canEdit}
-                      onChange={(e) => set("daily_limit", e.target.value)}
-                    />
-                  </Field>
-                  <Field label="Minimum wait time" hint="Minutes between sends">
-                    <Input
-                      type="number"
-                      min={0}
-                      value={form.sending_gap}
-                      disabled={!canEdit}
-                      onChange={(e) => set("sending_gap", e.target.value)}
-                    />
-                  </Field>
-                </div>
-                <div className="flex items-center justify-between">
-                  <div>
-                    <div className="text-sm font-medium">Campaign slow ramp</div>
-                    <div className="text-xs text-[var(--text-muted)]">
-                      Gradually increase campaign emails per day
-                    </div>
-                  </div>
-                  <Toggle
-                    checked={form.enable_slow_ramp}
-                    disabled={!canEdit}
-                    onChange={(v) => set("enable_slow_ramp", v)}
-                  />
-                </div>
-                <div className="grid grid-cols-2 gap-4">
-                  <Field label="Reply-to address" hint="Optional">
-                    <Input
-                      type="email"
-                      placeholder="reply@example.com"
-                      value={form.reply_to}
-                      disabled={!canEdit}
-                      onChange={(e) => set("reply_to", e.target.value)}
-                    />
-                  </Field>
-                  <Field label="Daily inbox placement test limit">
-                    <Input
-                      type="number"
-                      min={0}
-                      value={form.inbox_placement_test_limit}
-                      disabled={!canEdit}
-                      onChange={(e) => set("inbox_placement_test_limit", e.target.value)}
-                    />
-                  </Field>
-                </div>
-                <Field
-                  label="Custom tracking domain"
-                  hint={
-                    detail.tracking_domain_status
-                      ? `Status: ${detail.tracking_domain_status}`
-                      : "Leave blank to use the default"
-                  }
-                >
-                  <Input
-                    placeholder="track.example.com"
-                    value={form.tracking_domain_name}
-                    disabled={!canEdit}
-                    onChange={(e) => set("tracking_domain_name", e.target.value)}
-                  />
-                </Field>
-              </Card>
-
-              <Card className="space-y-4 p-4">
-                <div className="text-sm font-semibold">Sender identity</div>
-                <div className="grid grid-cols-2 gap-4">
-                  <Field label="First name">
-                    <Input
-                      value={form.first_name}
-                      disabled={!canEdit}
-                      onChange={(e) => set("first_name", e.target.value)}
-                    />
-                  </Field>
-                  <Field label="Last name">
-                    <Input
-                      value={form.last_name}
-                      disabled={!canEdit}
-                      onChange={(e) => set("last_name", e.target.value)}
-                    />
-                  </Field>
-                </div>
-              </Card>
-            </div>
-          )}
-
-          {tab === "warmup" && (
-            <div className="space-y-5">
-              <Card className="space-y-4 p-4">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <div className="text-sm font-semibold">Warmup</div>
-                    <div className="text-xs text-[var(--text-muted)]">
-                      {detail.warmup_started_at
-                        ? `Started ${new Date(detail.warmup_started_at).toLocaleDateString()}`
-                        : "Not started"}
-                    </div>
-                  </div>
-                  <Toggle
-                    checked={warmupOn}
-                    disabled={!canEdit || busy}
-                    onChange={(v) => doAction("warmup", { enabled: v })}
-                  />
-                </div>
-                <p className="text-[11px] text-[var(--text-faint)]">
-                  Toggling warmup is processed asynchronously by Instantly; the status refreshes a
-                  moment after you switch it.
-                </p>
-              </Card>
-
-              <Card className="space-y-4 p-4">
-                <div className="text-sm font-semibold">Warmup settings</div>
-                <div className="grid grid-cols-2 gap-4">
-                  <Field label="Daily warmup limit" hint="Suggested 10, max 200">
-                    <Input
-                      type="number"
-                      min={0}
-                      value={form.warmup_limit}
-                      disabled={!canEdit}
-                      onChange={(e) => set("warmup_limit", e.target.value)}
-                    />
-                  </Field>
-                  <Field label="Reply rate %" hint="Suggested 30">
-                    <Input
-                      type="number"
-                      min={0}
-                      max={100}
-                      value={form.warmup_reply_rate}
-                      disabled={!canEdit}
-                      onChange={(e) => set("warmup_reply_rate", e.target.value)}
-                    />
-                  </Field>
-                </div>
-                <Field label="Increase per day" hint="Daily ramp increment">
-                  <Select
-                    value={form.warmup_increment}
-                    disabled={!canEdit}
-                    onChange={(e) => set("warmup_increment", e.target.value)}
-                  >
-                    <option value="">—</option>
-                    {INCREMENT_OPTIONS.map((o) => (
-                      <option key={o.value} value={o.value}>
-                        {o.label}
-                      </option>
-                    ))}
-                  </Select>
-                </Field>
-              </Card>
-            </div>
-          )}
+          <Stat label="Warmup on" value={`${num(s.warmupOn)}/${num(s.total)}`} hint={`${num(s.ready)} ready to send`} />
+          <Stat
+            label="Avg warmup score"
+            value={s.avgScore != null ? `${s.avgScore}%` : "—"}
+            hint={x.minScore != null ? `Range ${x.minScore}% – ${x.maxScore}%` : undefined}
+          />
+          <Stat
+            label="Warming since"
+            value={date(x.firstStart)}
+            hint={
+              x.firstStart
+                ? `${daysAgo(x.firstStart, now)} days ago${
+                    x.lastStart && x.lastStart !== x.firstStart ? ` · newest started ${date(x.lastStart)}` : ""
+                  }`
+                : "No warmup start date"
+            }
+          />
+          <Stat
+            label="Days warming"
+            value={s.medianDays != null ? `${s.medianDays} days` : "—"}
+            hint={
+              x.minDays != null
+                ? `median · range ${x.minDays}–${x.maxDays} days${
+                    s.daysToReady != null ? ` · ~${s.daysToReady} more to reach ${DEFAULT_THRESHOLDS.minDays}` : ""
+                  }`
+                : undefined
+            }
+          />
+          <Stat label="Daily capacity" value={`${num(s.capacity)}/day`} hint="Sum of daily limits of active mailboxes" />
+          <Stat label="Providers" value={providers.length ? providers[0][0] : "—"} hint={providers.map(([k, n]) => `${k} ${n}`).join(" · ")} />
         </div>
-      ) : null}
+
+        {s.issues.length > 0 && (
+          <div className="rounded-lg border border-[var(--warn)] bg-[var(--warn-bg)] px-3 py-2 text-sm text-[var(--warn)]">
+            {s.issues.join(" · ")}
+          </div>
+        )}
+
+        <Card className="p-4">
+          <div className="mb-2 text-sm font-semibold">Campaigns using this tag</div>
+          {s.campaigns.length === 0 ? (
+            <div className="text-sm text-[var(--text-muted)]">Not used by any campaign.</div>
+          ) : (
+            <div className="flex flex-wrap gap-1.5">
+              {s.campaigns.map((c) => (
+                <Badge key={c.id} tone={c.sending ? "accent" : "neutral"}>
+                  {c.name} · {c.status_label}
+                </Badge>
+              ))}
+            </div>
+          )}
+        </Card>
+
+        {/* Quick actions on the whole tag */}
+        {canEdit && (
+          <Card className="space-y-3 p-4">
+            <div className="text-sm font-semibold">Quick actions — all {num(s.total)} mailboxes</div>
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" disabled={running || !s.total} onClick={() => setPending([{ action: "pause", value: null, label: "Pause all mailboxes" }])}>
+                <Icon name="pause" size={14} /> Pause all
+              </Button>
+              <Button size="sm" disabled={running || !s.total} onClick={() => setPending([{ action: "resume", value: null, label: "Resume all mailboxes" }])}>
+                <Icon name="play" size={14} /> Resume all
+              </Button>
+              <Button size="sm" disabled={running || !s.total} onClick={() => setPending([{ action: "warmup_on", value: null, label: "Turn warmup ON" }])}>
+                <Icon name="flame" size={14} /> Warmup on
+              </Button>
+              <Button size="sm" disabled={running || !s.total} onClick={() => setPending([{ action: "warmup_off", value: null, label: "Turn warmup OFF" }])}>
+                <Icon name="flame" size={14} /> Warmup off
+              </Button>
+            </div>
+          </Card>
+        )}
+
+        {/* Settings for the whole tag */}
+        <Card className="space-y-4 p-4">
+          <div>
+            <div className="text-sm font-semibold">Settings {canEdit ? "— edit to change all mailboxes in this tag" : ""}</div>
+            <div className="text-xs text-[var(--text-muted)]">
+              Shows the current value; “Mixed” means mailboxes in this tag differ. Only fields you change are sent.
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-4">
+            <Field label="Daily sending limit" hint={`Current: ${cur.daily_limit.text}`}>
+              <Input type="number" min={0} value={form.daily_limit} disabled={!canEdit || running} placeholder="Mixed" onChange={(e) => set("daily_limit", e.target.value)} />
+            </Field>
+            <Field label="Sending gap (minutes)" hint={`Current: ${cur.sending_gap.text}`}>
+              <Input type="number" min={0} value={form.sending_gap} disabled={!canEdit || running} placeholder="Mixed" onChange={(e) => set("sending_gap", e.target.value)} />
+            </Field>
+            <Field label="Campaign slow ramp" hint={`Current: ${cur.enable_slow_ramp.text}`}>
+              <Select value={form.enable_slow_ramp} disabled={!canEdit || running} onChange={(e) => set("enable_slow_ramp", e.target.value)}>
+                <option value="">— keep —</option>
+                <option value="true">On</option>
+                <option value="false">Off</option>
+              </Select>
+            </Field>
+            <Field label="Warmup daily limit" hint={`Current: ${cur.warmup_limit.text}`}>
+              <Input type="number" min={0} value={form.warmup_limit} disabled={!canEdit || running} placeholder="Mixed" onChange={(e) => set("warmup_limit", e.target.value)} />
+            </Field>
+            <Field label="Warmup increase per day" hint={`Current: ${cur.warmup_increment.text}`}>
+              <Select value={form.warmup_increment} disabled={!canEdit || running} onChange={(e) => set("warmup_increment", e.target.value)}>
+                <option value="">— keep —</option>
+                {INCREMENT_OPTIONS.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+            <Field label="Warmup reply rate %" hint={`Current: ${cur.warmup_reply_rate.text}`}>
+              <Input type="number" min={0} max={100} value={form.warmup_reply_rate} disabled={!canEdit || running} placeholder="Mixed" onChange={(e) => set("warmup_reply_rate", e.target.value)} />
+            </Field>
+          </div>
+          {canEdit && (
+            <div className="flex items-center justify-end gap-2">
+              <Button variant="ghost" disabled={running || !changes.length} onClick={() => setForm(initial)}>
+                Reset
+              </Button>
+              <Button variant="primary" disabled={running || !changes.length || !s.total} onClick={() => setPending(changes)}>
+                Apply {changes.length ? `${changes.length} change${changes.length > 1 ? "s" : ""}` : ""} to {num(s.total)} mailboxes
+              </Button>
+            </div>
+          )}
+        </Card>
+
+        {/* Confirmation */}
+        {pending && (
+          <Card className="space-y-3 border-[var(--accent)] p-4">
+            <div className="text-sm font-semibold">
+              Change {num(s.total)} mailboxes in “{s.label}” directly in Instantly?
+            </div>
+            <ul className="list-disc pl-5 text-sm">
+              {pending.map((p) => (
+                <li key={p.action}>{p.label}</li>
+              ))}
+            </ul>
+            <div className="flex justify-end gap-2">
+              <Button variant="ghost" onClick={() => setPending(null)}>
+                Cancel
+              </Button>
+              <Button variant="primary" onClick={() => runSteps(pending)}>
+                Confirm
+              </Button>
+            </div>
+          </Card>
+        )}
+
+        {/* Progress */}
+        {steps.length > 0 && (
+          <Card className="space-y-3 p-4">
+            <div className="text-sm font-semibold">{running ? "Applying…" : "Last run"}</div>
+            {steps.map((p) => (
+              <div key={p.action} className="text-sm">
+                <div className="flex items-center gap-2">
+                  {p.error ? (
+                    <Badge tone="bad">Failed</Badge>
+                  ) : p.op ? (
+                    <Badge
+                      tone={
+                        p.op.status === "completed"
+                          ? "ok"
+                          : p.op.status === "failed"
+                            ? "bad"
+                            : p.op.status === "completed_with_errors"
+                              ? "warn"
+                              : "info"
+                      }
+                    >
+                      {label(p.op.status)}
+                    </Badge>
+                  ) : (
+                    <Badge tone="neutral">Waiting</Badge>
+                  )}
+                  <span>{p.label}</span>
+                  {p.op && (
+                    <span className="ml-auto tabular-nums text-xs text-[var(--text-muted)]">
+                      {num(p.op.done)}/{num(p.op.total)}
+                      {p.op.failed ? ` · ${num(p.op.failed)} failed` : ""}
+                    </span>
+                  )}
+                </div>
+                {p.error && <div className="mt-1 text-xs text-[var(--bad)]">{p.error}</div>}
+                {p.op?.error && <div className="mt-1 text-xs text-[var(--bad)]">{p.op.error}</div>}
+              </div>
+            ))}
+            {!running && (
+              <div className="text-[11px] text-[var(--text-faint)]">
+                The tag list refreshes from Instantly after each run. Warmup on/off is processed by Instantly in the background and can take a minute to show.
+              </div>
+            )}
+          </Card>
+        )}
+      </div>
     </Drawer>
+  );
+}
+
+function Stat({ label: l, value, hint, tone }: { label: string; value: string; hint?: string; tone?: "bad" }) {
+  return (
+    <div className="rounded-lg border border-[var(--border)] px-3 py-2.5">
+      <div className="text-[11px] font-medium uppercase tracking-wide text-[var(--text-faint)]">{l}</div>
+      <div className={`mt-0.5 text-lg font-semibold tabular-nums ${tone === "bad" ? "text-[var(--bad)]" : ""}`}>{value}</div>
+      {hint && <div className="mt-0.5 text-xs text-[var(--text-muted)]">{hint}</div>}
+    </div>
+  );
+}
+
+/* ------------------------------ small pieces -------------------------------- */
+
+function ScoreBar({ score }: { score: number | null }) {
+  if (score == null) return <span className="text-[var(--text-faint)]">—</span>;
+  const tone = score >= 95 ? "var(--ok)" : score >= 85 ? "var(--warn)" : "var(--bad)";
+  return (
+    <span className="inline-flex items-center justify-end gap-2">
+      <span className="h-1.5 w-14 overflow-hidden rounded-full bg-[var(--surface-2)]">
+        <span className="block h-full rounded-full" style={{ width: `${Math.min(100, Math.max(0, score))}%`, background: tone }} />
+      </span>
+      <span className="w-9 text-right tabular-nums">{score}%</span>
+    </span>
+  );
+}
+
+function DashboardSkeleton() {
+  return (
+    <div>
+      <div className="mb-5 grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
+        {Array.from({ length: 5 }).map((_, i) => (
+          <Card key={i} className="p-4">
+            <Skeleton className="h-3 w-16" />
+            <Skeleton className="mt-3 h-7 w-20" />
+            <Skeleton className="mt-2 h-3 w-24" />
+          </Card>
+        ))}
+      </div>
+      <Card className="divide-y divide-[var(--border)]">
+        {Array.from({ length: 6 }).map((_, i) => (
+          <div key={i} className="flex items-center gap-4 px-4 py-3">
+            <Skeleton className="h-4 w-40" />
+            <Skeleton className="ml-auto h-4 w-12" />
+            <Skeleton className="h-4 w-12" />
+            <Skeleton className="h-4 w-20" />
+            <Skeleton className="h-5 w-16" />
+          </div>
+        ))}
+      </Card>
+    </div>
   );
 }

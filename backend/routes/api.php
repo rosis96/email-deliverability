@@ -4,11 +4,15 @@ use App\Http\Controllers\Api\ApprovalController;
 use App\Http\Controllers\Api\AuditLogController;
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\BatchController;
+use App\Http\Controllers\Api\BatchManagerController;
 use App\Http\Controllers\Api\DailyActivityController;
 use App\Http\Controllers\Api\DashboardController;
+use App\Http\Controllers\Api\InfrastructurePlanController;
 use App\Http\Controllers\Api\InstantlyAccountController;
 use App\Http\Controllers\Api\InstantlyBatchController;
 use App\Http\Controllers\Api\IntegrationController;
+use App\Http\Controllers\Api\MailboxController;
+use App\Http\Controllers\Api\PerformanceController;
 use App\Http\Controllers\Api\PlacementTestController;
 use App\Http\Controllers\Api\ProblemController;
 use App\Http\Controllers\Api\RotationController;
@@ -55,6 +59,9 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/instantly/workspaces/{workspace}/tags', [InstantlyAccountController::class, 'tags']);
     Route::get('/instantly/workspaces/{workspace}/account', [InstantlyAccountController::class, 'show']);
 
+    // --- Live batch manager (batch = Instantly tag), per workspace ---
+    Route::get('/instantly/workspaces/{workspace}/batch-overview', [BatchManagerController::class, 'overview']);
+
     // --- Batch <-> Instantly: reads + previews (any authenticated role) ---
     Route::get('/batches/{batch}/mailboxes', [InstantlyBatchController::class, 'mailboxes']);
     Route::get('/batches/{batch}/operations', [InstantlyBatchController::class, 'operations']);
@@ -62,6 +69,18 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/unassigned-accounts', [InstantlyBatchController::class, 'unassignedSummary']);
     Route::get('/workspaces/{workspace}/unassigned-accounts', [InstantlyBatchController::class, 'unassigned']);
     Route::post('/batches/{batch}/instantly/preview', [InstantlyBatchController::class, 'preview']);
+
+    // --- Mailbox overview + bulk-operation status (any authenticated role) ---
+    Route::get('/mailboxes/summary', [MailboxController::class, 'summary']);
+    Route::get('/instantly/workspaces/{workspace}/bulk-operations', [MailboxController::class, 'operations']);
+    Route::get('/mailbox-operations/{operation}', [MailboxController::class, 'operation']);
+
+    // --- Email Infrastructure & Meeting Forecasting (read) ---
+    Route::get('/infrastructure/plans', [InfrastructurePlanController::class, 'index']);
+
+    // --- Campaigns & performance (merged from Campaign OS) ---
+    Route::get('/instantly/workspaces/{workspace}/performance', [PerformanceController::class, 'performance']);
+    Route::get('/workspaces/{workspace}/target', [PerformanceController::class, 'target']);
 
     // --- Operational writes (super_admin, deliverability_manager, operator) ---
     Route::middleware('role:super_admin,deliverability_manager,operator')->group(function () {
@@ -91,6 +110,21 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('/instantly/workspaces/{workspace}/account/pause', [InstantlyAccountController::class, 'pause']);
         Route::post('/instantly/workspaces/{workspace}/account/resume', [InstantlyAccountController::class, 'resume']);
         Route::post('/instantly/workspaces/{workspace}/account/warmup', [InstantlyAccountController::class, 'warmup']);
+        // Bulk edit many mailboxes (selection / whole tag / filter).
+        Route::post('/instantly/workspaces/{workspace}/bulk', [MailboxController::class, 'bulk']);
+
+        // Live batch manager writes: tags, moving mailboxes, campaign rotation.
+        Route::post('/instantly/workspaces/{workspace}/tags', [BatchManagerController::class, 'createTag']);
+        Route::patch('/instantly/workspaces/{workspace}/tags/{tag}', [BatchManagerController::class, 'updateTag']);
+        Route::delete('/instantly/workspaces/{workspace}/tags/{tag}', [BatchManagerController::class, 'deleteTag']);
+        Route::post('/instantly/workspaces/{workspace}/batches/move', [BatchManagerController::class, 'move']);
+        Route::post('/instantly/workspaces/{workspace}/batches/rotate', [BatchManagerController::class, 'rotate']);
+
+        // Infrastructure plan inputs (audit-logged).
+        Route::put('/infrastructure/plans/{workspace}', [InfrastructurePlanController::class, 'update']);
+
+        // Monthly meeting commitment + meetings delivered (audit-logged).
+        Route::put('/workspaces/{workspace}/target', [PerformanceController::class, 'saveTarget']);
     });
 
     // --- Decisions restricted to managers/admins ---

@@ -148,6 +148,36 @@ class InstantlyClient
         return $out;
     }
 
+    /**
+     * Totals per campaign over a date range (all campaigns when no id given).
+     * Fields: campaign_id, campaign_name, campaign_status, leads_count,
+     * contacted_count, new_leads_contacted_count, emails_sent_count,
+     * reply_count, reply_count_unique, reply_count_automatic, bounced_count,
+     * unsubscribed_count, completed_count, total_opportunities, …
+     *
+     * @return array<int,array>
+     */
+    public function campaignsAnalytics(string $startDate, string $endDate): array
+    {
+        $res = $this->get('/campaigns/analytics', ['start_date' => $startDate, 'end_date' => $endDate]);
+
+        return array_is_list($res) ? $res : ($res['items'] ?? []);
+    }
+
+    /**
+     * Workspace-wide daily series across all campaigns.
+     * Fields: date, sent, contacted, new_leads_contacted, replies,
+     * unique_replies, replies_automatic, opportunities, unique_opportunities, …
+     *
+     * @return array<int,array>
+     */
+    public function campaignsDailyAnalytics(string $startDate, string $endDate): array
+    {
+        $res = $this->get('/campaigns/analytics/daily', ['start_date' => $startDate, 'end_date' => $endDate]);
+
+        return array_is_list($res) ? $res : ($res['items'] ?? []);
+    }
+
     /** One analytics request for a set of emails. */
     private function fetchDailyChunk(array $emails, string $startDate, string $endDate): array
     {
@@ -307,6 +337,29 @@ class InstantlyClient
         ]);
     }
 
+    /** Rename a tag / change its description. Returns the updated tag. */
+    public function updateCustomTag(string $id, array $body): array
+    {
+        return $this->write('patch', '/custom-tags/'.rawurlencode($id), $body);
+    }
+
+    /** Delete a tag (unassigns it from every mailbox/campaign in Instantly). */
+    public function deleteCustomTag(string $id): array
+    {
+        return $this->write('delete', '/custom-tags/'.rawurlencode($id));
+    }
+
+    /**
+     * Every campaign (list items carry NO sender info — use getCampaign for
+     * email_list / email_tag_list).
+     *
+     * @return array<int,array>
+     */
+    public function listCampaigns(): array
+    {
+        return $this->allCampaigns();
+    }
+
     /** Replace a campaign's sending accounts. */
     public function setCampaignSendingAccounts(string $id, array $emails): array
     {
@@ -323,9 +376,11 @@ class InstantlyClient
     private function write(string $method, string $path, array $body = []): array
     {
         $req = $this->http();
-        $res = $method === 'patch'
-            ? $req->patch($this->baseUrl.$path, $body)
-            : $req->post($this->baseUrl.$path, $body);
+        $res = match ($method) {
+            'patch' => $req->patch($this->baseUrl.$path, $body),
+            'delete' => $req->delete($this->baseUrl.$path),
+            default => $req->post($this->baseUrl.$path, $body),
+        };
 
         if ($res->status() === 401) {
             throw new RuntimeException('Instantly: invalid or missing API key (401).');

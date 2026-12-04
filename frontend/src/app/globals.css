@@ -15,6 +15,10 @@
   --text-faint: #9a9a94;
   --accent: #4f46e5;
   --accent-fg: #ffffff;
+  --accent-soft: rgba(79, 70, 229, 0.09);
+  --accent-text: #4338ca;
+  --shadow-sm: 0 1px 2px rgba(16, 16, 20, 0.04);
+  --shadow-md: 0 4px 16px -4px rgba(16, 16, 20, 0.10), 0 2px 4px -2px rgba(16, 16, 20, 0.05);
 
   --ok: #15803d;
   --ok-bg: #e7f6ec;
@@ -40,6 +44,10 @@ html.dark {
   --text-faint: #6a6a72;
   --accent: #6366f1;
   --accent-fg: #ffffff;
+  --accent-soft: rgba(99, 102, 241, 0.16);
+  --accent-text: #a5b4fc;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-md: 0 8px 24px -6px rgba(0, 0, 0, 0.5);
 
   --ok: #34d399;
   --ok-bg: #0e2a20;
@@ -81,6 +89,37 @@ body {
 }
 
 /* Thin scrollbars for dense tables */
+/* Numbers line up in tables and KPI tiles */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Visible keyboard focus everywhere, invisible for mouse clicks */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Skeleton shimmer for loading states */
+@keyframes rc-shimmer {
+  0% { background-position: -400px 0; }
+  100% { background-position: 400px 0; }
+}
+.skeleton {
+  background: linear-gradient(90deg, var(--surface-2) 0%, var(--border) 50%, var(--surface-2) 100%);
+  background-size: 800px 100%;
+  animation: rc-shimmer 1.4s ease-in-out infinite;
+  border-radius: 6px;
+}
+
+@keyframes rc-slide-in {
+  from { transform: translateX(24px); opacity: 0; }
+  to { transform: translateX(0); opacity: 1; }
+}
+.animate-slide-in {
+  animation: rc-slide-in 180ms ease-out;
+}
+
 ::-webkit-scrollbar {
   height: 10px;
   width: 10px;

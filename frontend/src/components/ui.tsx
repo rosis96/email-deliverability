@@ -1,4 +1,7 @@
+"use client";
+
 import Link from "next/link";
+import { useEffect } from "react";
 import type { InputHTMLAttributes, ReactNode, SelectHTMLAttributes } from "react";
 import { Icon } from "./icons";
 
@@ -44,36 +47,53 @@ export function Card({
 }) {
   return (
     <div
-      className={`rounded-xl border border-[var(--border)] bg-[var(--surface)] ${className}`}
+      className={`rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-sm)] ${className}`}
     >
       {children}
     </div>
   );
 }
 
+const valueTone: Record<Tone, string> = {
+  ok: "text-[var(--ok)]",
+  warn: "text-[var(--warn)]",
+  bad: "text-[var(--bad)]",
+  info: "text-[var(--info)]",
+  neutral: "",
+  accent: "text-[var(--accent)]",
+};
+
 export function StatCard({
   label,
   value,
   hint,
   tone,
+  icon,
 }: {
   label: string;
   value: ReactNode;
   hint?: ReactNode;
   tone?: Tone;
+  icon?: string;
 }) {
   return (
     <Card className="p-4">
-      <div className="text-xs font-medium uppercase tracking-wide text-[var(--text-faint)]">
-        {label}
+      <div className="flex items-center justify-between gap-2">
+        <div className="text-xs font-medium uppercase tracking-wide text-[var(--text-faint)]">{label}</div>
+        {icon && (
+          <span className={`flex h-7 w-7 items-center justify-center rounded-lg ${tone ? toneStyles[tone] : "bg-[var(--surface-2)] text-[var(--text-muted)]"}`}>
+            <Icon name={icon} size={15} />
+          </span>
+        )}
       </div>
-      <div className="mt-1 flex items-baseline gap-2">
-        <span className="text-2xl font-semibold tabular-nums">{value}</span>
-        {tone && <Dot tone={tone} />}
-      </div>
+      <div className={`mt-1.5 text-2xl font-semibold tracking-tight tabular-nums ${tone ? valueTone[tone] : ""}`}>{value}</div>
       {hint && <div className="mt-1 text-xs text-[var(--text-muted)]">{hint}</div>}
     </Card>
   );
+}
+
+export function Skeleton({ className = "" }: { className?: string }) {
+  return <div className={`skeleton ${className}`} />;
 }
 
 export function Button({
@@ -90,19 +110,20 @@ export function Button({
   type?: "button" | "submit";
   variant?: "default" | "primary" | "ghost" | "danger";
   disabled?: boolean;
-  size?: "sm" | "md";
+  size?: "sm" | "md" | "lg";
   className?: string;
 }) {
   const variants: Record<string, string> = {
     default:
       "border border-[var(--border-strong)] bg-[var(--surface)] hover:bg-[var(--surface-2)] text-[var(--text)]",
-    primary: "bg-[var(--accent)] text-[var(--accent-fg)] hover:opacity-90",
+    primary: "bg-[var(--accent)] text-[var(--accent-fg)] shadow-sm hover:brightness-110",
     ghost: "hover:bg-[var(--surface-2)] text-[var(--text-muted)]",
     danger: "border border-[var(--border-strong)] text-[var(--bad)] hover:bg-[var(--bad-bg)]",
   };
   const sizes: Record<string, string> = {
     sm: "px-2.5 py-1 text-xs",
     md: "px-3.5 py-1.5 text-sm",
+    lg: "px-4 py-2.5 text-sm",
   };
   return (
     <button
@@ -128,8 +149,8 @@ export function PageHeader({
   return (
     <div className="mb-6 flex flex-wrap items-end justify-between gap-3">
       <div>
-        <h1 className="text-xl font-semibold tracking-tight">{title}</h1>
-        {subtitle && <p className="mt-0.5 text-sm text-[var(--text-muted)]">{subtitle}</p>}
+        <h1 className="text-[22px] font-semibold tracking-tight">{title}</h1>
+        {subtitle && <p className="mt-1 max-w-3xl text-sm text-[var(--text-muted)]">{subtitle}</p>}
       </div>
       {actions && <div className="flex items-center gap-2">{actions}</div>}
     </div>
@@ -144,19 +165,34 @@ export function Spinner() {
   );
 }
 
-export function EmptyState({ title, hint }: { title: string; hint?: string }) {
+export function EmptyState({
+  title,
+  hint,
+  icon = "search",
+  action,
+}: {
+  title: string;
+  hint?: string;
+  icon?: string;
+  action?: ReactNode;
+}) {
   return (
-    <div className="rounded-xl border border-dashed border-[var(--border-strong)] p-10 text-center">
+    <div className="flex flex-col items-center rounded-xl border border-dashed border-[var(--border-strong)] px-6 py-12 text-center">
+      <span className="mb-3 flex h-10 w-10 items-center justify-center rounded-full bg-[var(--surface-2)] text-[var(--text-faint)]">
+        <Icon name={icon} size={18} />
+      </span>
       <p className="text-sm font-medium">{title}</p>
-      {hint && <p className="mt-1 text-xs text-[var(--text-muted)]">{hint}</p>}
+      {hint && <p className="mt-1 max-w-sm text-xs text-[var(--text-muted)]">{hint}</p>}
+      {action && <div className="mt-4">{action}</div>}
     </div>
   );
 }
 
 export function ErrorNote({ message }: { message: string }) {
   return (
-    <div className="rounded-lg border border-[var(--bad)] bg-[var(--bad-bg)] px-4 py-3 text-sm text-[var(--bad)]">
-      {message}
+    <div className="flex items-start gap-2 rounded-lg border border-[var(--bad)]/40 bg-[var(--bad-bg)] px-4 py-3 text-sm text-[var(--bad)]">
+      <Icon name="problems" size={16} className="mt-0.5 shrink-0" />
+      <span>{message}</span>
     </div>
   );
 }
@@ -164,7 +200,7 @@ export function ErrorNote({ message }: { message: string }) {
 /* --- Dense table primitives --- */
 export function Table({ children }: { children: ReactNode }) {
   return (
-    <div className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+    <div className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-sm)]">
       <table className="w-full border-collapse text-sm">{children}</table>
     </div>
   );
@@ -298,11 +334,23 @@ export function Drawer({
   footer?: ReactNode;
   children: ReactNode;
 }) {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", onKey);
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      document.body.style.overflow = prev;
+    };
+  }, [open, onClose]);
+
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-50 flex justify-end">
-      <div className="absolute inset-0 bg-black/40 backdrop-blur-[1px]" onClick={onClose} />
-      <div className="relative flex h-full w-full max-w-xl flex-col border-l border-[var(--border)] bg-[var(--surface)] shadow-2xl">
+    <div className="fixed inset-0 z-50 flex justify-end" role="dialog" aria-modal="true">
+      <div className="absolute inset-0 bg-black/40 backdrop-blur-[2px]" onClick={onClose} />
+      <div className="animate-slide-in relative flex h-full w-full max-w-xl flex-col border-l border-[var(--border)] bg-[var(--surface)] shadow-2xl">
         <div className="flex items-start justify-between gap-3 border-b border-[var(--border)] px-5 py-3.5">
           <div className="min-w-0">
             <div className="truncate text-base font-semibold">{title}</div>
@@ -312,7 +360,7 @@ export function Drawer({
             {actions}
             <button
               onClick={onClose}
-              title="Close"
+              title="Close (Esc)"
               className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--surface-2)]"
             >
               <Icon name="x" size={18} />
