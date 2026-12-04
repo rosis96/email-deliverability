@@ -15,6 +15,7 @@ const NAV: { section: string; items: NavItem[] }[] = [
   {
     section: "Operate",
     items: [
+      { href: "/overview", label: "All workspaces", icon: "reports" },
       { href: "/email-accounts", label: "Dashboard", icon: "overview", workspace: true },
       { href: "/campaigns", label: "Campaigns", icon: "activity", workspace: true },
       { href: "/batches", label: "Batches", icon: "batches", workspace: true },

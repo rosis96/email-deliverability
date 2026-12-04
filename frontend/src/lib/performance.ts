@@ -1,3 +1,5 @@
+import { funnel, scenario, type PlanInputs } from "./forecast";
+
 /**
  * Campaigns & performance (merged from Campaign OS). Pure helpers.
  *
@@ -53,7 +55,10 @@ export type Target = {
   period: string; // YYYY-MM
   meeting_commitment: number | null;
   commitment_type: CommitmentType;
-  meetings_to_date: number | null;
+  booked_to_date: number | null;
+  attended_to_date: number | null;
+  qualified_to_date: number | null;
+  meetings_to_date: number | null; // the committed stage (derived by the API)
   notes: string | null;
   updated_at: string | null;
   updated_by: string | null;
@@ -72,6 +77,9 @@ export const HEALTH: Record<HealthKey, { label: string; tone: "ok" | "warn" | "b
 };
 
 export const MIN_SENDING_DAYS = 5;
+
+/** Worst first, for sorting the all-workspaces table. */
+export const HEALTH_ORDER: HealthKey[] = ["critical", "at_risk", "attention", "not_reported", "insufficient", "no_target", "on_track"];
 
 const iso = (d: Date) => d.toISOString().slice(0, 10);
 
@@ -180,17 +188,37 @@ export function rangeDates(key: RangeKey, today: Date): { start: string; end: st
 
 /* --------------------------------- totals --------------------------------- */
 
-export function totals(campaigns: CampaignPerf[]) {
+export type Sums = {
+  sending: number;
+  sent: number;
+  new_contacted: number;
+  contacted: number;
+  replies: number;
+  bounced: number;
+  opportunities: number;
+};
+
+export type Totals = ReturnType<typeof derive>;
+
+export function totals(campaigns: CampaignPerf[]): Totals {
   const s = (k: keyof CampaignPerf) => campaigns.reduce((a, c) => a + (typeof c[k] === "number" ? (c[k] as number) : 0), 0);
-  const sent = s("sent");
-  const newContacted = s("new_contacted");
-  const contacted = s("contacted");
-  const replies = s("replies");
-  const bounced = s("bounced");
-  const opportunities = s("opportunities");
-  // Always Σ numerators ÷ Σ denominators, never an average of rates.
-  return {
+  return derive({
     sending: campaigns.filter((c) => c.sending).length,
+    sent: s("sent"),
+    new_contacted: s("new_contacted"),
+    contacted: s("contacted"),
+    replies: s("replies"),
+    bounced: s("bounced"),
+    opportunities: s("opportunities"),
+  });
+}
+
+/** Rates from summed counts: always Σ numerators ÷ Σ denominators, never an average of rates. */
+export function derive(x: Sums) {
+  const { sent, contacted, replies, bounced, opportunities } = x;
+  const newContacted = x.new_contacted;
+  return {
+    sending: x.sending,
     sent,
     newContacted,
     contacted,
@@ -204,3 +232,85 @@ export function totals(campaigns: CampaignPerf[]) {
 }
 
 export const pct = (v: number | null, dp = 2) => (v == null || !Number.isFinite(v) ? "—" : `${v.toFixed(dp)}%`);
+
+/* ----------------------------- plan vs actual ------------------------------ */
+/*
+ * Campaign OS's "Expected vs Actual", fed by the Infrastructure plan instead
+ * of a separate forecast. The month plan is the planner's selected reply-rate
+ * scenario. Expected by today = month plan × sending days elapsed ÷ sending
+ * days in the month (linear, Mon–Fri). Projected = actual ÷ elapsed × total.
+ * Rates are per new lead contacted on both sides so they compare like for like.
+ */
+
+export type PvaRow = {
+  key: string;
+  label: string;
+  kind: "count" | "rate";
+  plan: number | null;
+  expected: number | null;
+  actual: number | null;
+  variance: number | null; // counts: actual − expected · rates: percentage points
+  variancePct: number | null; // counts only
+  projected: number | null;
+  note?: string;
+};
+
+export function planVsActual(inputs: PlanInputs, t: Totals, target: Target | null, h: Health): PvaRow[] {
+  const s = scenario(inputs, inputs.selected_reply_rate);
+  const f = funnel(inputs);
+  const frac = h.totalDays > 0 ? Math.min(1, h.elapsedDays / h.totalDays) : 0;
+  const canProject = h.elapsedDays >= MIN_SENDING_DAYS;
+
+  const planReplies = f.detailed ? s.prospects * (inputs.selected_reply_rate / 100) : null;
+  const booked = f.detailed ? s.positive_replies * ((inputs.booking_pct ?? 0) / 100) : inputs.meeting_target;
+  const attended = f.detailed ? booked * ((inputs.attendance_pct ?? 0) / 100) : null;
+  const qualified = attended != null ? attended * ((inputs.qualification_pct ?? 0) / 100) : null;
+
+  const count = (key: string, label: string, plan: number | null, actual: number | null, note?: string): PvaRow => {
+    const expected = plan != null ? plan * frac : null;
+    const variance = actual != null && expected != null ? actual - expected : null;
+    return {
+      key,
+      label,
+      kind: "count",
+      plan,
+      expected,
+      actual,
+      variance,
+      variancePct: variance != null && expected ? (variance / expected) * 100 : null,
+      projected: actual != null && canProject ? (actual / h.elapsedDays) * h.totalDays : null,
+      note,
+    };
+  };
+  const rate = (key: string, label: string, planNum: number | null, actualNum: number | null, note?: string): PvaRow => {
+    const plan = planNum != null && s.leads > 0 ? (planNum / s.leads) * 100 : null;
+    const actual = actualNum != null && t.newContacted > 0 ? (actualNum / t.newContacted) * 100 : null;
+    return {
+      key,
+      label,
+      kind: "rate",
+      plan,
+      expected: plan,
+      actual,
+      variance: plan != null && actual != null ? actual - plan : null,
+      variancePct: null,
+      projected: null,
+      note,
+    };
+  };
+
+  const rows: PvaRow[] = [
+    count("leads", "New leads contacted", s.leads, t.newContacted),
+    count("emails", "Emails sent", s.emails, t.sent),
+  ];
+  if (planReplies != null) {
+    rows.push(count("replies", "Replies", planReplies, t.replies, "Unique, excluding auto-replies"));
+    rows.push(rate("reply_rate", "Reply rate", planReplies, t.replies, "Replies ÷ new leads contacted"));
+  }
+  rows.push(count("positive", "Positive replies", s.positive_replies, t.opportunities, "Instantly opportunities"));
+  rows.push(rate("positive_rate", "Positive reply rate", s.positive_replies, t.opportunities, "Opportunities ÷ new leads contacted"));
+  rows.push(count("booked", "Meetings booked", booked, target?.booked_to_date ?? null, "Entered by the team"));
+  if (attended != null) rows.push(count("attended", "Meetings attended", attended, target?.attended_to_date ?? null, "Entered by the team"));
+  if (qualified != null) rows.push(count("qualified", "Meetings qualified", qualified, target?.qualified_to_date ?? null, "Entered by the team"));
+  return rows;
+}
