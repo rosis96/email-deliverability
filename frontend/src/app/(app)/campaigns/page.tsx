@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import {
   Badge,
   Button,
@@ -37,6 +37,7 @@ import {
   type DailyPerf,
   type Health,
   type Performance,
+  type PvaRow,
   type RangeKey,
   type Target,
   type Totals,
@@ -182,14 +183,14 @@ export default function CampaignsPage() {
                 />
               </div>
 
-              {range === "this_month" && plan?.ws === ws && (
-                <PlanVsActual inputs={plan.inputs} t={t} target={targetReady ? target!.data : null} h={h} />
+              {range === "this_month" && plan?.ws === ws ? (
+                <PlanVsActual inputs={plan.inputs} t={t} target={targetReady ? target!.data : null} h={h} daily={perf.daily} />
+              ) : (
+                <div className="mb-5 grid gap-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:grid-cols-2">
+                  <AreaChart title="Total sent" daily={perf.daily} field="sent" />
+                  <AreaChart title="Total replies" daily={perf.daily} field="replies" />
+                </div>
               )}
-
-              <div className="mb-5 grid gap-4 lg:grid-cols-2">
-                <DailyChart title="Emails sent per day" daily={perf.daily} field="sent" />
-                <DailyChart title="Replies per day" daily={perf.daily} field="replies" />
-              </div>
 
               <div className="mb-3 flex items-center gap-3">
                 <h2 className="text-base font-semibold">Campaigns</h2>
@@ -454,84 +455,147 @@ function TargetCard({
 
 /* ------------------------------ plan vs actual ------------------------------ */
 
-function PlanVsActual({ inputs, t, target, h }: { inputs: PlanInputs | null; t: Totals; target: Target | null; h: Health }) {
-  if (!inputs) {
-    return (
-      <Card className="mb-5 flex flex-wrap items-center justify-between gap-3 p-5">
-        <div>
-          <div className="text-sm font-semibold">Plan vs actual</div>
-          <p className="mt-1 text-sm text-[var(--text-muted)]">
-            No forecast plan is saved for this workspace yet. Save one in Infrastructure to see what was expected by today.
-          </p>
-        </div>
-        <Link href="/infrastructure" className="text-sm font-medium text-[var(--accent-text)] hover:underline">
-          Open Infrastructure →
-        </Link>
-      </Card>
-    );
+const MEETING_KEYS = ["booked", "attended", "qualified"];
+const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+
+function fmtVal(r: PvaRow, v: number | null, short = false): string {
+  if (v == null) return "—";
+  if (r.kind === "rate") return pct(v);
+  if (MEETING_KEYS.includes(r.key)) return (Math.round(v * 10) / 10).toLocaleString();
+  const n = Math.round(v);
+  return short && Math.abs(n) >= 1000 ? compact.format(n) : num(n);
+}
+
+/** "−43.6% vs expected" for counts, "−0.12 pp vs plan" for rates. */
+function varianceText(r: PvaRow): { text: string; tone: "ok" | "bad" | "muted" } | null {
+  if (r.variance == null) return null;
+  const behind = r.variance < 0 && (r.kind === "rate" ? r.variance < -0.05 : (r.variancePct ?? 0) < -15);
+  const tone = behind ? "bad" : r.variance > 0 ? "ok" : "muted";
+  if (r.kind === "rate") {
+    const v = Math.round(r.variance * 100) / 100;
+    return { text: `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v).toFixed(2)} pp`, tone };
   }
-  const rows = planVsActual(inputs, t, target, h);
-  const fmt = (r: (typeof rows)[number], v: number | null) =>
-    v == null ? "—" : r.kind === "rate" ? pct(v) : ["booked", "attended", "qualified"].includes(r.key) ? (Math.round(v * 10) / 10).toLocaleString() : num(Math.round(v));
-  const signed = (r: (typeof rows)[number]) => {
-    if (r.variance == null) return "—";
-    const v = r.kind === "rate" ? Math.round(r.variance * 100) / 100 : Math.round(r.variance);
-    const body = r.kind === "rate" ? `${Math.abs(v).toFixed(2)} pp` : Math.abs(v).toLocaleString();
-    return `${v > 0 ? "+" : v < 0 ? "−" : ""}${body}${r.variancePct != null ? ` (${r.variancePct > 0 ? "+" : ""}${Math.round(r.variancePct)}%)` : ""}`;
+  if (r.variancePct != null) {
+    const v = Math.round(r.variancePct * 10) / 10;
+    return { text: `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v)}%`, tone };
+  }
+  const v = Math.round(r.variance);
+  return { text: `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v).toLocaleString()}`, tone };
+}
+
+function PvaCard({ r }: { r: PvaRow }) {
+  const v = varianceText(r);
+  const toneCls = v?.tone === "bad" ? "text-[var(--bad)]" : v?.tone === "ok" ? "text-[var(--ok)]" : "text-[var(--text-muted)]";
+  return (
+    <div className="flex flex-col rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
+      <div className="flex items-center gap-1.5 text-sm text-[var(--text-muted)]">
+        <span className="truncate">{r.label}</span>
+        {r.note && (
+          <span title={r.note} className="cursor-help text-[var(--text-faint)]">
+            <Icon name="info" size={13} />
+          </span>
+        )}
+      </div>
+
+      {/* expected (top) */}
+      <div className="mt-2 flex items-baseline justify-between gap-2 border-b border-dashed border-[var(--border)] pb-2">
+        <span className="text-[11px] font-medium uppercase tracking-wide text-[var(--text-faint)]">
+          {r.kind === "rate" ? "Planned" : "Expected"}
+        </span>
+        <span className="text-sm font-medium tabular-nums text-[var(--text-muted)]" title={fmtVal(r, r.expected)}>
+          {fmtVal(r, r.expected, true)}
+        </span>
+      </div>
+
+      {/* actual (below) */}
+      <div className="mt-2 text-[11px] font-medium uppercase tracking-wide text-[var(--text-faint)]">Actual</div>
+      {r.actual == null ? (
+        <div className="mt-0.5 text-lg font-medium text-[var(--text-faint)]">Not reported</div>
+      ) : (
+        <div className="mt-0.5 text-[1.75rem] font-semibold leading-tight tracking-tight tabular-nums" title={fmtVal(r, r.actual)}>
+          {fmtVal(r, r.actual, true)}
+        </div>
+      )}
+      <div className="mt-1 text-xs">
+        {v ? (
+          <>
+            <span className={`font-medium tabular-nums ${toneCls}`}>{v.text}</span>{" "}
+            <span className="text-[var(--text-muted)]">vs {r.kind === "rate" ? "plan" : "expected"}</span>
+          </>
+        ) : (
+          <span className="text-[var(--text-faint)]">—</span>
+        )}
+      </div>
+
+      {r.kind === "count" && (
+        <div className="mt-auto pt-2 text-[11px] text-[var(--text-faint)]">
+          Month plan {fmtVal(r, r.plan, true)}
+          {r.projected != null && <> · pace → {fmtVal(r, r.projected, true)}</>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PlanVsActual({
+  inputs,
+  t,
+  target,
+  h,
+  daily,
+}: {
+  inputs: PlanInputs | null;
+  t: Totals;
+  target: Target | null;
+  h: Health;
+  daily: DailyPerf[];
+}) {
+  const rows = inputs ? planVsActual(inputs, t, target, h) : [];
+  const perDay = (key: string) => {
+    const p = rows.find((r) => r.key === key)?.plan;
+    return p != null && h.totalDays > 0 ? p / h.totalDays : null;
   };
 
   return (
-    <Card className="mb-5 overflow-hidden">
-      <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--border)] px-5 py-3">
-        <div className="text-sm font-semibold">Plan vs actual · this month</div>
-        <div className="text-xs text-[var(--text-muted)]">
-          Plan = Infrastructure forecast at {inputs.selected_reply_rate}% · {h.elapsedDays} of {h.totalDays} sending days done
+    <section className="mb-5 rounded-2xl border border-[var(--border)] bg-[var(--surface-2)] p-4">
+      <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2 px-1">
+        <h2 className="text-lg font-semibold">Expected vs actual · this month</h2>
+        {inputs ? (
+          <span className="text-xs text-[var(--text-muted)]">
+            Plan = Infrastructure forecast at {inputs.selected_reply_rate}% · {h.elapsedDays} of {h.totalDays} sending days done
+          </span>
+        ) : (
+          <Link href="/infrastructure" className="text-sm font-medium text-[var(--accent-text)] hover:underline">
+            Set a plan in Infrastructure →
+          </Link>
+        )}
+      </div>
+
+      {inputs ? (
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-3">
+          {rows.map((r) => (
+            <PvaCard key={r.key} r={r} />
+          ))}
         </div>
+      ) : (
+        <p className="px-1 text-sm text-[var(--text-muted)]">
+          No forecast plan is saved for this workspace yet, so there is nothing to compare against. Actual results are below.
+        </p>
+      )}
+
+      <div className="mt-3 grid gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 lg:grid-cols-2">
+        <AreaChart title="Total sent" daily={daily} field="sent" pace={perDay("emails")} />
+        <AreaChart title="Total replies" daily={daily} field="replies" pace={perDay("replies")} />
       </div>
-      <div className="overflow-x-auto">
-        <table className="w-full border-collapse text-sm">
-          <thead>
-            <tr className="text-left text-[11px] uppercase tracking-wide text-[var(--text-faint)]">
-              <th className="px-5 py-2 font-medium">Metric</th>
-              <th className="px-3 py-2 text-right font-medium">Month plan</th>
-              <th className="px-3 py-2 text-right font-medium">Expected by today</th>
-              <th className="px-3 py-2 text-right font-medium">Actual</th>
-              <th className="px-3 py-2 text-right font-medium">Variance</th>
-              <th className="px-5 py-2 text-right font-medium">Month-end at this pace</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((r) => {
-              const behind = r.variance != null && r.variance < 0 && (r.kind === "rate" ? r.variance < -0.05 : (r.variancePct ?? 0) < -15);
-              const ahead = r.variance != null && r.variance > 0;
-              return (
-                <tr key={r.key} className="border-t border-[var(--border)]">
-                  <td className="px-5 py-2">
-                    <div className="font-medium">{r.label}</div>
-                    {r.note && <div className="text-[11px] text-[var(--text-faint)]">{r.note}</div>}
-                  </td>
-                  <td className="px-3 py-2 text-right tabular-nums text-[var(--text-muted)]">{fmt(r, r.plan)}</td>
-                  <td className="px-3 py-2 text-right tabular-nums">{r.kind === "rate" ? "—" : fmt(r, r.expected)}</td>
-                  <td className="px-3 py-2 text-right font-semibold tabular-nums">
-                    {r.actual == null ? <span className="font-normal text-[var(--text-faint)]">Not reported</span> : fmt(r, r.actual)}
-                  </td>
-                  <td
-                    className={`px-3 py-2 text-right tabular-nums ${behind ? "text-[var(--bad)]" : ahead ? "text-[var(--ok)]" : "text-[var(--text-muted)]"}`}
-                  >
-                    {signed(r)}
-                  </td>
-                  <td className="px-5 py-2 text-right tabular-nums text-[var(--text-muted)]">{fmt(r, r.projected)}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
-      <p className="border-t border-[var(--border)] px-5 py-2 text-[11px] text-[var(--text-faint)]">
-        Expected = month plan × sending days done ÷ sending days in the month (Mon–Fri). Rates compare against the plan itself, in
-        percentage points. Month-end needs {MIN_SENDING_DAYS}+ sending days. Instantly figures include today so far.
-      </p>
-    </Card>
+
+      {inputs && (
+        <p className="mt-2 px-1 text-[11px] text-[var(--text-faint)]">
+          Expected = month plan × sending days done ÷ sending days in the month (Mon–Fri). Rates compare against the plan in
+          percentage points. Pace needs {MIN_SENDING_DAYS}+ sending days. Dashed chart line = plan per sending day. Instantly
+          figures include today so far.
+        </p>
+      )}
+    </section>
   );
 }
 
@@ -547,78 +611,200 @@ function MiniStat({ label, value, hint }: { label: string; value: string; hint?:
 
 /* --------------------------------- chart ---------------------------------- */
 
-/** Single-series daily bar chart: one hue, hover tooltip, table fallback. */
-function DailyChart({ title, daily, field }: { title: string; daily: DailyPerf[]; field: "sent" | "replies" }) {
+const shortDate = (s: string) => {
+  const d = new Date(s);
+  return Number.isNaN(d.getTime()) ? s : d.toLocaleDateString("en", { month: "short", day: "numeric", timeZone: "UTC" });
+};
+
+function niceMax(v: number): number {
+  if (v <= 0) return 1;
+  const p = 10 ** Math.floor(Math.log10(v));
+  const f = v / p;
+  return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * p;
+}
+
+/** Monotone cubic (Fritsch–Carlson): smooth, never overshoots below zero. */
+function monotonePath(p: [number, number][]): string {
+  const n = p.length;
+  if (n === 0) return "";
+  if (n === 1) return `M${p[0][0]},${p[0][1]}`;
+  const dx: number[] = [];
+  const m: number[] = [];
+  for (let i = 0; i < n - 1; i++) {
+    dx[i] = p[i + 1][0] - p[i][0];
+    m[i] = (p[i + 1][1] - p[i][1]) / dx[i];
+  }
+  const t: number[] = new Array(n);
+  t[0] = m[0];
+  t[n - 1] = m[n - 2];
+  for (let i = 1; i < n - 1; i++) t[i] = m[i - 1] * m[i] <= 0 ? 0 : (m[i - 1] + m[i]) / 2;
+  for (let i = 0; i < n - 1; i++) {
+    if (m[i] === 0) {
+      t[i] = 0;
+      t[i + 1] = 0;
+      continue;
+    }
+    const a = t[i] / m[i];
+    const b = t[i + 1] / m[i];
+    const s = a * a + b * b;
+    if (s > 9) {
+      const k = 3 / Math.sqrt(s);
+      t[i] = k * a * m[i];
+      t[i + 1] = k * b * m[i];
+    }
+  }
+  let d = `M${p[0][0]},${p[0][1]}`;
+  for (let i = 0; i < n - 1; i++) {
+    const s = dx[i] / 3;
+    d += ` C${p[i][0] + s},${p[i][1] + t[i] * s} ${p[i + 1][0] - s},${p[i + 1][1] - t[i + 1] * s} ${p[i + 1][0]},${p[i + 1][1]}`;
+  }
+  return d;
+}
+
+/** Single-series smooth area chart with crosshair tooltip, optional plan-pace line, table fallback. */
+function AreaChart({
+  title,
+  daily,
+  field,
+  pace,
+}: {
+  title: string;
+  daily: DailyPerf[];
+  field: "sent" | "replies";
+  pace?: number | null;
+}) {
+  const gid = useId().replace(/:/g, "");
   const [hover, setHover] = useState<number | null>(null);
   const [asTable, setAsTable] = useState(false);
-  const max = Math.max(1, ...daily.map((d) => d[field]));
-  const total = daily.reduce((a, d) => a + d[field], 0);
-  const h = 140;
-  const ticks = [max, Math.round(max / 2), 0];
-  const active = hover != null ? daily[hover] : null;
+  const n = daily.length;
+  const vals = daily.map((d) => d[field]);
+  const total = vals.reduce((a, v) => a + v, 0);
+  const max = niceMax(Math.max(1, ...vals, pace ?? 0));
+  const W = 600;
+  const H = 160;
+  const x = (i: number) => (n <= 1 ? W / 2 : (i / (n - 1)) * W);
+  const y = (v: number) => H - (v / max) * H;
+  const line = monotonePath(vals.map((v, i) => [x(i), y(v)]));
+  const area = n > 1 ? `${line} L${x(n - 1)},${H} L${x(0)},${H} Z` : "";
+  const active = hover ?? (n > 0 ? n - 1 : null);
+  const labelIdx = n <= 1 ? [0] : Array.from(new Set(Array.from({ length: Math.min(6, n) }, (_, k) => Math.round((k * (n - 1)) / (Math.min(6, n) - 1)))));
+  const paceLabel = pace != null ? (pace >= 10 ? num(Math.round(pace)) : (Math.round(pace * 10) / 10).toString()) : null;
+
+  const onMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (n === 0) return;
+    const r = e.currentTarget.getBoundingClientRect();
+    const i = Math.round(((e.clientX - r.left) / r.width) * (n - 1));
+    setHover(Math.max(0, Math.min(n - 1, i)));
+  };
 
   return (
-    <Card className="p-4">
-      <div className="mb-3 flex items-start justify-between gap-2">
-        <div>
-          <div className="text-sm font-semibold">{title}</div>
-          <div className="text-xs text-[var(--text-muted)]">
-            {active ? `${date(active.date)}: ${num(active[field])}` : `${num(total)} total · ${daily.length} days`}
-          </div>
+    <div>
+      <div className="mb-2 flex flex-wrap items-center gap-x-4 gap-y-1">
+        <div className="flex items-center gap-2 text-sm">
+          <span className="inline-block h-2 w-2 rounded-full bg-[var(--accent)]" />
+          <span className="text-[var(--text-muted)]">{title}</span>
+          <span className="font-semibold tabular-nums">{num(total)}</span>
         </div>
-        <button onClick={() => setAsTable((v) => !v)} className="text-xs text-[var(--text-muted)] hover:text-[var(--text)]">
+        {paceLabel && (
+          <div className="flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
+            <span className="inline-block w-4 border-t-2 border-dashed border-[var(--text-faint)]" />
+            Plan pace {paceLabel}/sending day
+          </div>
+        )}
+        <button onClick={() => setAsTable((v) => !v)} className="ml-auto text-xs text-[var(--text-muted)] hover:text-[var(--text)]">
           {asTable ? "Show chart" : "Show table"}
         </button>
       </div>
-      {daily.length === 0 ? (
-        <div className="flex h-[140px] items-center justify-center text-xs text-[var(--text-faint)]">No sending in this range</div>
+
+      {n === 0 ? (
+        <div className="flex h-[160px] items-center justify-center text-xs text-[var(--text-faint)]">No sending in this range</div>
       ) : asTable ? (
-        <div className="max-h-[160px] overflow-y-auto text-xs">
+        <div className="max-h-[180px] overflow-y-auto text-xs">
           {daily.map((d) => (
             <div key={d.date} className="flex justify-between border-b border-[var(--border)] py-1">
-              <span>{date(d.date)}</span>
+              <span>{shortDate(d.date)}</span>
               <span className="tabular-nums">{num(d[field])}</span>
             </div>
           ))}
         </div>
       ) : (
         <div className="flex gap-2">
-          <div className="flex h-[140px] flex-col justify-between text-right text-[10px] tabular-nums text-[var(--text-faint)]">
-            {ticks.map((t, i) => (
-              <span key={i}>{num(t)}</span>
-            ))}
+          <div className="flex h-[160px] flex-col justify-between text-right text-[10px] tabular-nums text-[var(--text-faint)]">
+            <span>{num(max)}</span>
+            <span>0</span>
           </div>
-          <div className="relative flex-1" onMouseLeave={() => setHover(null)}>
-            <div className="pointer-events-none absolute inset-x-0 top-0 border-t border-dashed border-[var(--border)]" />
-            <div className="pointer-events-none absolute inset-x-0 top-1/2 border-t border-dashed border-[var(--border)]" />
-            <div className="flex items-end gap-[2px] border-b border-[var(--border-strong)]" style={{ height: h }}>
-              {daily.map((d, i) => (
-                <div
-                  key={d.date}
-                  className="flex h-full flex-1 cursor-default items-end"
-                  onMouseEnter={() => setHover(i)}
-                  title={`${date(d.date)}: ${num(d[field])}`}
-                >
-                  <div
-                    className="w-full rounded-t-[4px] transition-opacity"
-                    style={{
-                      height: `${(d[field] / max) * 100}%`,
-                      minHeight: d[field] > 0 ? 2 : 0,
-                      background: "var(--accent)",
-                      opacity: hover == null || hover === i ? 1 : 0.45,
-                    }}
+          <div className="min-w-0 flex-1">
+            <div className="relative h-[160px] cursor-crosshair" onMouseMove={onMove} onMouseLeave={() => setHover(null)}>
+              <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="absolute inset-0 h-full w-full overflow-visible">
+                <defs>
+                  <linearGradient id={gid} x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.22" />
+                    <stop offset="100%" stopColor="var(--accent)" stopOpacity="0" />
+                  </linearGradient>
+                </defs>
+                {[0.25, 0.5, 0.75].map((f) => (
+                  <line key={f} x1={0} x2={W} y1={H * f} y2={H * f} stroke="var(--border)" strokeDasharray="3 4" vectorEffect="non-scaling-stroke" />
+                ))}
+                <line x1={0} x2={W} y1={H} y2={H} stroke="var(--border-strong)" vectorEffect="non-scaling-stroke" />
+                {area && <path d={area} fill={`url(#${gid})`} />}
+                {pace != null && (
+                  <line
+                    x1={0}
+                    x2={W}
+                    y1={y(pace)}
+                    y2={y(pace)}
+                    stroke="var(--text-faint)"
+                    strokeWidth={1.5}
+                    strokeDasharray="6 5"
+                    vectorEffect="non-scaling-stroke"
                   />
-                </div>
-              ))}
+                )}
+                <path d={line} fill="none" stroke="var(--accent)" strokeWidth={2} strokeLinecap="round" vectorEffect="non-scaling-stroke" />
+              </svg>
+
+              {active != null && (
+                <>
+                  {hover != null && (
+                    <div className="pointer-events-none absolute inset-y-0 w-px bg-[var(--border-strong)]" style={{ left: `${(x(active) / W) * 100}%` }} />
+                  )}
+                  <div
+                    className="pointer-events-none absolute h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-[var(--surface)] bg-[var(--accent)] shadow-[0_0_0_3px_color-mix(in_srgb,var(--accent)_20%,transparent)]"
+                    style={{ left: `${(x(active) / W) * 100}%`, top: `${(y(vals[active]) / H) * 100}%` }}
+                  />
+                  {hover != null && (
+                    <div
+                      className="pointer-events-none absolute top-0 z-10 rounded-lg bg-[var(--text)] px-2.5 py-1.5 text-xs whitespace-nowrap text-[var(--surface)] shadow-lg"
+                      style={{
+                        left: `${(x(active) / W) * 100}%`,
+                        transform: `translateX(${active > n / 2 ? "calc(-100% - 8px)" : "8px"})`,
+                      }}
+                    >
+                      <div className="opacity-70">{shortDate(daily[active].date)}</div>
+                      <div className="font-semibold tabular-nums">{num(vals[active])}</div>
+                      {paceLabel && <div className="opacity-70">plan {paceLabel}/day</div>}
+                    </div>
+                  )}
+                </>
+              )}
             </div>
-            <div className="mt-1 flex justify-between text-[10px] text-[var(--text-faint)]">
-              <span>{date(daily[0].date)}</span>
-              <span>{date(daily[daily.length - 1].date)}</span>
+            <div className="relative mt-1.5 h-4 text-[10px] text-[var(--text-faint)]">
+              {labelIdx.map((i, k) => (
+                <span
+                  key={i}
+                  className="absolute whitespace-nowrap"
+                  style={{
+                    left: `${(x(i) / W) * 100}%`,
+                    transform: k === 0 && n > 1 ? "none" : k === labelIdx.length - 1 && n > 1 ? "translateX(-100%)" : "translateX(-50%)",
+                  }}
+                >
+                  {shortDate(daily[i].date)}
+                </span>
+              ))}
             </div>
           </div>
         </div>
       )}
-    </Card>
+    </div>
   );
 }
 
